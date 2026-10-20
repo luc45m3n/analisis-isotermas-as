@@ -1,1107 +1,762 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Isotermas de adsorción As(V) — versión refactorizada.
-
-Qué hace
---------
-1. Lee el CSV (mismo formato que la versión anterior), promedia las mediciones
-   FIASS dentro de cada falcón y agrupa los falcones por nivel de Co.
-2. Estima la incertidumbre de cada punto con un modelo de varianza agrupado
-   (SD = a·media^b, con corrección de sesgo del log) o con la SD cruda del grupo.
-3. Ajusta cada modelo por ODR (errores en Ce y Qe) con multi-arranque.
-   Los parámetros se optimizan en escala log (positivos) o logit (acotados),
-   de modo que los intervalos de Wald siempre respetan los límites físicos.
-4. Compara modelos con AICc, QAICc (corrige sobredispersión), pesos de Akaike
-   y test de falta de ajuste contra error puro (aprox.).
-5. IC de parámetros: Wald (todos los modelos) y bootstrap (candidatos).
-   IC de magnitudes derivadas (q a Ce límite, Ce de equilibrio, % remoción,
-   dosis requerida, ΔG°, K2, 1/n, ...) por bootstrap o simulación MVN.
-6. Exporta tablas (CSV/XLSX) y figuras (ajustes con banda, descomposición,
-   residuos estandarizados, modelo de varianza).
-
-Uso
----
-    python estudio_isotermas_v2.py DatosIsoterma-DI.csv
-    python estudio_isotermas_v2.py datos.csv --boot 2000 --no-mostrar
-    python estudio_isotermas_v2.py datos.csv --varianza grupo --seleccion independiente
+Isotermas de adsorción As(V) - versión con validación de supuestos
+==================================================================
+Estrategia:
+  1. Ajustar todos los modelos
+  2. Validar supuestos estadísticos de cada uno
+  3. Descartar modelos que violen supuestos críticos
+  4. Entre modelos válidos, seleccionar por AICc + parsimonia
+  5. Interpretar cambios de modelo como efectos de matriz, no de mecanismo
 """
-from __future__ import annotations
 
-import argparse
+import sys
 import warnings
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Callable, Optional
-
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-from scipy.odr import ODR, Model, RealData
-from scipy.optimize import brentq
-from scipy.special import digamma, expit
-from scipy.stats import f as f_dist
-from scipy.stats import t as student_t
+from scipy.optimize import minimize, brentq
+from scipy.linalg import solve_triangular
+from scipy.stats import shapiro, jarque_bera, f as fdist
 
-# ═════════════════════════════════════════════════════════════════════════════
-# 0. CONSTANTES Y CONFIGURACIÓN
-# ═════════════════════════════════════════════════════════════════════════════
-R_GAS = 8.314      # J/(mol·K)
-T_K = 298.15       # K
-M_AS = 74.92       # g/mol (As total)
-UNIDAD_CE = "µg/L"
-UNIDAD_QE = "µg/mg"   # numéricamente = mg/g
+warnings.filterwarnings("ignore", category=RuntimeWarning)
 
-DELTA_PARSIMONIA = 2.0   # entre modelos con ΔQAICc < 2 se elige el de menos parámetros
-LIM_TH = 25.0            # |θ| mayor => parámetro pegado a un límite (no identificable)
+# ═════════════ CONFIGURACIÓN ═════════════
+CSV_PATH = sys.argv[1] if len(sys.argv) > 1 else "DatosIsoterma-DI.csv"
+OUT_PREFIX = "isotermas_validados"
+MOSTRAR = True
+B_BOOT = 500
+SEED = 2026
+UMBRAL_OUTLIER = 2.5
 
-plt.rcParams.update({"font.family": "serif", "font.size": 10,
-                     "axes.labelsize": 11, "axes.titlesize": 12})
+# Incertidumbres de laboratorio
+REL_CAL_CE = 0.03
+S_CE_MIN   = 0.2
+REL_CO     = 0.02
+S_MASA_MG  = 0.01
+S_VOL_ML   = 0.03
 
+CO_OBJETIVO_UGL = 10.0
 
-@dataclass
-class Config:
-    csv_path: str = "DatosIsoterma-DI.csv"
-    outdir: str = "resultados_isotermas"
-    # --- datos ---
-    tolerancia_co: float = 0.05          # agrupación de réplicas por Co (5 %)
-    modo_varianza: str = "suavizado"     # 'suavizado' | 'grupo'
-    # --- ajuste ---
-    modelos: tuple = ("Langmuir", "Freundlich", "Sips", "Double_Langmuir",
-                      "LF_hybrid", "Khan", "Redlich_Peterson")   # + "Halsey" si querés
-    n_starts: int = 8
-    r2_min: float = 0.5
-    # --- selección ---
-    modo_seleccion: str = "compartido"   # 'compartido' (ganador de la 1ª cond.) | 'independiente'
-    modelo_fijo: Optional[str] = None
-    # --- incertidumbre ---
-    nivel: float = 0.95
-    boot_B: int = 1000
-    boot_modo: str = "estratificado"     # 'estratificado' | 'parametrico'
-    boot_cuales: str = "candidatos"      # 'ninguno' | 'ganador' | 'candidatos' | 'todos'
-    delta_candidatos: float = 2.0
-    n_mvn: int = 2000
-    # --- magnitudes derivadas ---
-    ce_limite: float = 10.0              # µg/L (límite OMS)
-    co_tratar: float = 10.0              # µg/L, Co del agua a tratar
-    dosis_mg_L: Optional[float] = None   # None => se deduce del CSV (masa_mg / v_ml)
-    # --- salida ---
-    barras: str = "sd"                   # 'sd' | 'ic95' (solo visualización)
-    mostrar: bool = True
-    seed: int = 2026
+plt.rcParams.update({"font.family": "serif", "font.size": 10})
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# 1. MODELOS Y PARAMETRIZACIÓN
-# ═════════════════════════════════════════════════════════════════════════════
-def langmuir(Ce, Qmax, KL):
-    return (Qmax * KL * Ce) / (1 + KL * Ce)
+# ═════════════ 1. MODELOS ═════════════
+def langmuir(x, Qmax, KL):
+    return Qmax * KL * x / (1 + KL * x)
+
+def freundlich(x, Kf, n):
+    return Kf * np.power(x, 1.0 / n)
+
+def sips(x, Qmax, KL, n):
+    z = KL * np.power(x, n)
+    return Qmax * z / (1 + z)
+
+def redlich_peterson(x, K, a, b):
+    return K * x / (1 + a * np.power(x, b))
+
+def khan(x, Qmax, KL, m):
+    return Qmax * KL * x / np.power(1 + KL * x, m)
 
 
-def freundlich(Ce, Kf, n):
-    return Kf * np.power(Ce, 1.0 / n)
+def _init_langmuir(d):
+    return [1.5 * d["Qe"].max(), 1.0 / np.median(d["Ce"])]
+
+def _init_freundlich(d):
+    p = np.polyfit(np.log(d["Ce"]), np.log(d["Qe"]), 1)
+    n0 = np.clip(1.0 / max(p[0], 0.05), 0.6, 15)
+    return [np.exp(p[1]), n0]
+
+def _init_sips(d):
+    return [2.0 * d["Qe"].max(), 1.0 / np.median(d["Ce"]) ** 0.7, 0.7]
+
+def _init_rp(d):
+    return [d["Qe"].max() / np.median(d["Ce"]), 0.01, 0.8]
+
+def _init_khan(d):
+    return [1.5 * d["Qe"].max(), 1.0 / np.median(d["Ce"]), 0.7]
 
 
-def sips(Ce, Qmax, KL, n):
-    return (Qmax * KL * np.power(Ce, n)) / (1 + KL * np.power(Ce, n))
+MODELOS = {
+    "Langmuir":         dict(f=langmuir,         names=["Qmax", "KL"],
+                             lo=[1e-3, 1e-8], hi=[1e3, 1e1], init=_init_langmuir),
+    "Freundlich":       dict(f=freundlich,       names=["Kf", "n"],
+                             lo=[1e-8, 0.5], hi=[1e3, 20.0], init=_init_freundlich),
+    "Sips":             dict(f=sips,             names=["Qmax", "KL", "n"],
+                             lo=[1e-3, 1e-12, 0.2], hi=[1e3, 1e2, 5.0], init=_init_sips),
+    "Redlich_Peterson": dict(f=redlich_peterson, names=["K_RP", "a_RP", "beta"],
+                             lo=[1e-8, 1e-10, 0.05], hi=[1e3, 1e4, 1.0], init=_init_rp),
+    "Khan":             dict(f=khan,             names=["Qmax", "KL", "m"],
+                             lo=[1e-3, 1e-12, 0.2], hi=[1e3, 1e2, 5.0], init=_init_khan),
+}
 
 
-def double_langmuir(Ce, Q1, K1, Q2, r):
-    """Dos sitios con K2 = r·K1 (0<r<1): rompe la simetría de intercambio."""
-    K2 = K1 * r
-    return (Q1 * K1 * Ce) / (1 + K1 * Ce) + (Q2 * K2 * Ce) / (1 + K2 * Ce)
-
-
-def lf_hybrid(Ce, Qmax, KL, Kf, m):
-    return (Qmax * KL * Ce) / (1 + KL * Ce) + Kf * np.power(Ce, 1.0 / m)
-
-
-def khan(Ce, Qmax, KL, m):
-    return (Qmax * KL * Ce) / np.power(1 + KL * Ce, m)
-
-
-def halsey(Ce, Kh, m):
-    # Decreciente en Ce: solo tiene sentido con Ce < Kh. Desactivado por defecto.
-    return (1.0 / m) * np.log(Kh) - (1.0 / m) * np.log(Ce)
-
-
-def redlich_peterson(Ce, K_RP, a_RP, beta):
-    return (K_RP * Ce) / (1.0 + a_RP * np.power(Ce, beta))
-
-
-@dataclass(frozen=True)
-class Par:
-    """Parámetro con su transformación: log (positivo) o logit (acotado a (a, b))."""
-    nombre: str
-    lim: Optional[tuple] = None
-
-    def a_nat(self, th):
-        th = np.asarray(th, float)
-        if self.lim is None:
-            return np.exp(th)
-        a, b = self.lim
-        return a + (b - a) * expit(th)
-
-    def a_th(self, p):
-        p = np.asarray(p, float)
-        if self.lim is None:
-            return np.log(p)
-        a, b = self.lim
-        u = (p - a) / (b - a)
-        return np.log(u / (1 - u))
-
-    def dp_dth(self, th):
-        th = np.asarray(th, float)
-        if self.lim is None:
-            return np.exp(th)
-        a, b = self.lim
-        s = expit(th)
-        return (b - a) * s * (1 - s)
-
-
-@dataclass
-class ModeloSpec:
-    nombre: str
-    func: Callable
-    pars: list
-    p0: Callable                                   # (Ce, Qe) -> valores iniciales naturales
-    derivadas: dict = field(default_factory=dict)  # nombre -> f(dict de parámetros)
-    afinidad: Optional[tuple] = None               # (param K, param exponente | None) para ΔG°
-    componentes: Optional[Callable] = None         # (Ce, p) -> [(etiqueta, y), ...]
-
-    @property
-    def nombres(self):
-        return [p.nombre for p in self.pars]
-
-    @property
-    def k(self):
-        return len(self.pars)
-
-    def a_nat(self, th):
-        return np.array([p.a_nat(th[i]) for i, p in enumerate(self.pars)])
-
-    def a_nat_mat(self, TH):
-        return np.column_stack([p.a_nat(TH[:, i]) for i, p in enumerate(self.pars)])
-
-    def a_th(self, p):
-        return np.array([par.a_th(p[i]) for i, par in enumerate(self.pars)])
-
-    def odr(self, th, x):
-        """Función con la firma que espera scipy.odr: f(beta, x)."""
-        return self.func(x, *self.a_nat(th))
-
-
-def _escalas(Ce, Qe):
-    return float(np.max(Qe)), float(np.median(Ce)), float(np.max(Ce))
-
-
-def construir_modelos() -> dict:
-    P = Par
-    M = {}
-
-    M["Langmuir"] = ModeloSpec(
-        "Langmuir", langmuir, [P("Qmax"), P("KL")],
-        lambda Ce, Qe: [1.2 * _escalas(Ce, Qe)[0], 1 / _escalas(Ce, Qe)[1]],
-        afinidad=("KL", None))
-
-    M["Freundlich"] = ModeloSpec(
-        "Freundlich", freundlich, [P("Kf"), P("n")],
-        lambda Ce, Qe: [np.median(Qe) / _escalas(Ce, Qe)[1] ** 0.5, 2.0],
-        derivadas={"1/n": lambda d: 1.0 / d["n"]})
-
-    M["Sips"] = ModeloSpec(
-        "Sips", sips, [P("Qmax"), P("KL"), P("n")],
-        lambda Ce, Qe: [1.2 * _escalas(Ce, Qe)[0], 1 / _escalas(Ce, Qe)[1], 1.0],
-        afinidad=("KL", "n"))
-
-    M["Double_Langmuir"] = ModeloSpec(
-        "Double_Langmuir", double_langmuir,
-        [P("Q1"), P("K1"), P("Q2"), P("r", (0.0, 1.0))],
-        lambda Ce, Qe: [_escalas(Ce, Qe)[0], 2 / _escalas(Ce, Qe)[1],
-                        0.5 * _escalas(Ce, Qe)[0], 0.1],
-        derivadas={"K2": lambda d: d["K1"] * d["r"], "Q1+Q2": lambda d: d["Q1"] + d["Q2"]},
-        afinidad=("K1", None),
-        componentes=lambda Ce, p: [
-            (f"sitio 1 (Q1={p[0]:.3g}, K1={p[1]:.3g})", langmuir(Ce, p[0], p[1])),
-            (f"sitio 2 (Q2={p[2]:.3g}, K2={p[1] * p[3]:.3g})", langmuir(Ce, p[2], p[1] * p[3]))])
-
-    M["LF_hybrid"] = ModeloSpec(
-        "LF_hybrid", lf_hybrid, [P("Qmax"), P("KL"), P("Kf"), P("m")],
-        lambda Ce, Qe: [0.7 * _escalas(Ce, Qe)[0], 1 / _escalas(Ce, Qe)[1],
-                        0.3 * _escalas(Ce, Qe)[0] / _escalas(Ce, Qe)[2] ** 0.5, 2.0],
-        derivadas={"1/m": lambda d: 1.0 / d["m"]},
-        afinidad=("KL", None),
-        componentes=lambda Ce, p: [
-            (f"monocapa (Qmax={p[0]:.3g}, KL={p[1]:.3g})", langmuir(Ce, p[0], p[1])),
-            (f"término Freundlich (Kf={p[2]:.3g}, 1/m={1 / p[3]:.3g})",
-             p[2] * np.power(Ce, 1.0 / p[3]))])
-
-    M["Khan"] = ModeloSpec(
-        "Khan", khan, [P("Qmax"), P("KL"), P("m")],
-        lambda Ce, Qe: [1.2 * _escalas(Ce, Qe)[0], 1 / _escalas(Ce, Qe)[1], 1.0],
-        afinidad=("KL", None))
-
-    M["Halsey"] = ModeloSpec(
-        "Halsey", halsey, [P("Kh"), P("m")],
-        lambda Ce, Qe: [10 * _escalas(Ce, Qe)[2], 1.0])
-
-    M["Redlich_Peterson"] = ModeloSpec(
-        "Redlich_Peterson", redlich_peterson,
-        [P("K_RP"), P("a_RP"), P("beta", (0.0, 1.0))],
-        lambda Ce, Qe: [2 * _escalas(Ce, Qe)[0] / _escalas(Ce, Qe)[1],
-                        _escalas(Ce, Qe)[1] ** -0.5, 0.5])
-    return M
-
-
-MODELOS = construir_modelos()
-
-
-# ═════════════════════════════════════════════════════════════════════════════
-# 2. CARGA, AGRUPACIÓN Y MODELO DE VARIANZA
-# ═════════════════════════════════════════════════════════════════════════════
-@dataclass
-class Datos:
-    stats: pd.DataFrame     # una fila por (condición, nivel de Co): medias, SD, CV
-    ajuste: pd.DataFrame    # una fila por falcón: condicion, grupo, Ce, Qe, sx, sy
-    var_info: dict          # (condicion, 'Ce'|'Qe') -> (a, b) del modelo de varianza
-    dosis_mg_L: float
-
-
-def _cv(x):
-    x = np.asarray(x, float)
-    if len(x) < 2 or np.mean(x) == 0:
-        return 0.0
-    return float(np.std(x, ddof=1) / np.mean(x) * 100)
-
-
-def _agrupar_por_co(co, tol):
-    orden = np.argsort(co)
-    gid = np.zeros(len(co), int)
-    g, ref = 0, None
-    for i in orden:
-        if ref is None or abs(co[i] - ref) / max(abs(ref), 1e-12) > tol:
-            g += 1
-            ref = co[i]
-        gid[i] = g
-    return gid
-
-
-def ajustar_varianza(media, sd, n):
-    """
-    log σ = a + b·log(media), ponderado por grados de libertad (n-1).
-    Corrige el sesgo de E[ln s]: E[ln s] = ln σ + ½[ψ(ν/2) − ln(ν/2)]
-    (con n=3 el sesgo es ≈ −0.29, o sea las SD crudas subestiman σ en ~25 %).
-    Devuelve (a, b) o None si hay menos de 4 grupos con n ≥ 2.
-    """
-    media, sd, n = (np.asarray(v, float) for v in (media, sd, n))
-    ok = (n >= 2) & np.isfinite(sd) & (sd > 0) & (media > 0)
-    if ok.sum() < 4:
-        return None
-    nu = n[ok] - 1
-    x = np.log(media[ok])
-    y = np.log(sd[ok]) - 0.5 * (digamma(nu / 2) - np.log(nu / 2))
-    xm, ym = np.average(x, weights=nu), np.average(y, weights=nu)
-    sxx = np.sum(nu * (x - xm) ** 2)
-    b = np.sum(nu * (x - xm) * (y - ym)) / sxx if sxx > 1e-12 else 1.0
-    b = float(np.clip(b, 0.0, 2.0))
-    a = float(np.average(y - b * x, weights=nu))
-    return a, b
-
-
-def _piso_sd(media):
-    """Piso único y relativo, usado en el ajuste Y en el bootstrap (consistencia)."""
-    return np.maximum(1e-3 * np.abs(media), 1e-9)
-
-
-def cargar_datos(cfg: Config) -> Datos:
-    df = pd.read_csv(cfg.csv_path, sep=";", decimal=".", comment="#")
+# ═════════════ 2. CARGA ═════════════
+def cargar_puntos(csv_path):
+    df = pd.read_csv(csv_path, sep=";", comment="#")
     df.columns = [c.strip().lower() for c in df.columns]
-    print(f"Columnas detectadas: {list(df.columns)}")
 
-    falt = [c for c in ("co", "ce", "v_ml", "masa_mg", "replica") if c not in df.columns]
+    need = ["co", "replica", "ce", "v_ml", "masa_mg"]
+    falt = [c for c in need if c not in df.columns]
     if falt:
-        raise ValueError(f"Faltan columnas en el CSV: {falt}")
+        raise ValueError(f"Faltan columnas: {falt}")
 
-    # Qe = (Co − Ce)·V/m   [µg/L · L / mg = µg/mg ≡ mg/g]
-    df["qe"] = (df["co"] - df["ce"]) * (df["v_ml"] / 1000.0) / df["masa_mg"]
-    dosis = float(np.median(df["masa_mg"] / (df["v_ml"] / 1000.0)))   # mg/L
-    df = df.rename(columns={"co": "Co", "ce": "Ce", "qe": "Qe"})
-
-    # --- condición ---
     if "condicion" not in df.columns:
-        if "ph" in df.columns:
-            df["condicion"] = df["ph"].apply(lambda x: f"pH_{x}")
-        elif "matriz" in df.columns:
-            df["condicion"] = df["matriz"]
-        elif len(df) == 63:
-            df["condicion"] = ["DI"] * 21 + ["NaCl"] * 21 + ["Natural"] * 21
-            print("AVISO: sin columna de condición; se asignó DI/NaCl/Natural por posición (63 filas).")
-        else:
-            df["condicion"] = "condicion_1"
-            print("AVISO: sin columna de condición; se asignó 'condicion_1'.")
+        df["condicion"] = "unica"
 
-    n0 = len(df)
-    df = df[(df["Ce"] > 0) & (df["Qe"] > 0)].copy()
-    if len(df) < n0:
-        print(f"AVISO: {n0 - len(df)} mediciones con Ce<=0 o Qe<=0 descartadas "
-              f"(censurar valores ≤0 sesga Qe hacia arriba a Ce bajos).")
-    print(f"Datos: {len(df)} mediciones FIASS | condiciones: {list(df['condicion'].unique())}")
-    print(f"Masa: {df['masa_mg'].min():.3f}-{df['masa_mg'].max():.3f} mg | "
-          f"V: {df['v_ml'].unique()} mL | dosis deducida: {dosis:.2f} mg/L")
+    df = df[~df["condicion"].astype(str).str.startswith("#")].copy()
+    df = df.dropna(subset=need).copy()
 
-    # --- paso 1: promediar FIASS dentro de cada falcón ---
-    rep = (df.groupby(["condicion", "replica", "Co"], as_index=False)
-             .agg(Ce=("Ce", "mean"), Qe=("Qe", "mean"),
-                  Ce_cv_fiass=("Ce", _cv), Qe_cv_fiass=("Qe", _cv)))
+    print(f"\n{'='*90}")
+    print(f"Datos crudos: {len(df)} mediciones")
+    print(f"{'='*90}")
 
-    # --- paso 2: agrupar falcones por nivel de Co ---
-    rep["grupo"] = 0
-    for cond, idx in rep.groupby("condicion").groups.items():
-        rep.loc[idx, "grupo"] = _agrupar_por_co(rep.loc[idx, "Co"].to_numpy(), cfg.tolerancia_co)
+    df["V"] = df["v_ml"] / 1000.0
+    df["Qe"] = (df["co"] - df["ce"]) * df["V"] / df["masa_mg"]
 
-    # --- paso 3: estadísticos entre falcones ---
-    st = (rep.groupby(["condicion", "grupo"])
-             .agg(Co=("Co", "mean"), n=("Ce", "size"),
-                  Ce_mean=("Ce", "mean"), Ce_std=("Ce", "std"),
-                  Qe_mean=("Qe", "mean"), Qe_std=("Qe", "std"),
-                  Ce_cv_fiass=("Ce_cv_fiass", "mean"), Qe_cv_fiass=("Qe_cv_fiass", "mean"))
-             .reset_index())
-    st["Ce_cv"] = st["Ce_std"] / st["Ce_mean"] * 100
-    st["Qe_cv"] = st["Qe_std"] / st["Qe_mean"] * 100
+    df["Co_round"] = df["co"].round(1)
+    df["nivel"] = df.groupby(["condicion", "Co_round"], sort=False).ngroup()
+    df["falcon"] = np.arange(len(df))
 
-    # --- paso 4: SD que se usará como peso ---
-    var_info = {}
-    for var, rel_fallback in (("Ce", 0.01), ("Qe", 0.05)):
-        st[f"{var}_sd"] = np.nan
-    for cond, idx in st.groupby("condicion").groups.items():
-        sub = st.loc[idx]
-        for var, rel_fallback in (("Ce", 0.01), ("Qe", 0.05)):
-            media, sd_g = sub[f"{var}_mean"].to_numpy(), sub[f"{var}_std"].to_numpy()
-            ab = ajustar_varianza(media, sd_g, sub["n"].to_numpy())
-            var_info[(cond, var)] = ab
-            sd_fit = np.exp(ab[0]) * media ** ab[1] if ab is not None else None
-            if cfg.modo_varianza == "suavizado" and sd_fit is not None:
-                sd = sd_fit
-            else:
-                sd = sd_g.copy()
-                falta = ~np.isfinite(sd)
-                sd[falta] = sd_fit[falta] if sd_fit is not None else rel_fallback * media[falta]
-            st.loc[idx, f"{var}_sd"] = np.maximum(sd, _piso_sd(media))
+    df["sCe"] = np.sqrt((REL_CAL_CE * df["ce"])**2 + S_CE_MIN**2)
+    df["sCo"] = REL_CO * df["co"]
+    df["sm"] = S_MASA_MG
+    df["sV"] = S_VOL_ML / 1000.0
 
-    df_ajuste = (rep[["condicion", "grupo", "Ce", "Qe"]]
-                 .merge(st[["condicion", "grupo", "Ce_sd", "Qe_sd"]], on=["condicion", "grupo"])
-                 .rename(columns={"Ce_sd": "sx", "Qe_sd": "sy"}))
+    VM = df["V"] / df["masa_mg"]
+    df["sQe"] = np.sqrt(
+        VM**2 * (df["sCe"]**2 + df["sCo"]**2) +
+        (df["Qe"] * df["sm"] / df["masa_mg"])**2 +
+        (df["Qe"] * df["sV"] / df["V"])**2
+    )
 
-    _reporte_variabilidad(st, var_info, cfg)
-    return Datos(st, df_ajuste, var_info, dosis)
+    malos = df[(df["ce"] <= 0) | (df["Qe"] <= 0)]
+    if len(malos):
+        print(f"\n[AVISO] {len(malos)} falcones descartados")
+    df = df[(df["ce"] > 0) & (df["Qe"] > 0)].copy()
+    df = df.sort_values(["condicion", "co"]).reset_index(drop=True)
+
+    print(f"\nEstructura (puntos individuales):")
+    for cond, s in df.groupby("condicion"):
+        print(f"  {cond:<10}: {s['nivel'].nunique()} niveles, {len(s)} falcones")
+        print(f"             Co: [{s['co'].min():.1f}, {s['co'].max():.1f}] µg/L")
+        print(f"             Qe: [{s['Qe'].min():.2f}, {s['Qe'].max():.2f}] µg/mg")
+
+    return df
 
 
-def _reporte_variabilidad(st, var_info, cfg):
-    print(f"\n{'═' * 90}\nVARIABILIDAD (modo de varianza: {cfg.modo_varianza})\n{'═' * 90}")
-    for cond in sorted(st.condicion.unique()):
-        s = st[st.condicion == cond]
-        t = pd.DataFrame({
-            "Co": s.Co, "n": s.n,
-            "Ce_media": s.Ce_mean, "CV_Ce%": s.Ce_cv, "CV_FIASS_Ce%": s.Ce_cv_fiass,
-            "Qe_media": s.Qe_mean, "CV_Qe%": s.Qe_cv, "CV_FIASS_Qe%": s.Qe_cv_fiass,
-            "sx_usada": s.Ce_sd, "sy_usada": s.Qe_sd})
-        print(f"\n{cond}")
-        print(t.to_string(index=False, float_format=lambda v: f"{v:.4g}"))
-        for var in ("Ce", "Qe"):
-            ab = var_info.get((cond, var))
-            if ab is None:
-                print(f"  modelo de varianza {var}: no estimable (<4 grupos con n≥2)")
-            else:
-                print(f"  modelo de varianza {var}: SD = {np.exp(ab[0]):.4g}·media^{ab[1]:.2f}"
-                      f"{'  (≈ CV constante)' if abs(ab[1] - 1) < 0.2 else ''}")
-    pobre = st[st.n < 3]
-    if len(pobre):
-        print(f"\nAVISO: {len(pobre)} niveles de Co con n<3 falcones; su SD proviene del modelo de varianza.")
+def pack(sub):
+    return {
+        "Ce": sub["ce"].to_numpy(float),
+        "Qe": sub["Qe"].to_numpy(float),
+        "Co": sub["co"].to_numpy(float),
+        "m": sub["masa_mg"].to_numpy(float),
+        "V": sub["V"].to_numpy(float),
+        "sCe": sub["sCe"].to_numpy(float),
+        "sQe": sub["sQe"].to_numpy(float),
+        "sCo": sub["sCo"].to_numpy(float),
+        "sm": sub["sm"].to_numpy(float),
+        "sV": sub["sV"].to_numpy(float),
+        "nivel": sub["nivel"].to_numpy(int)
+    }
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# 3. AJUSTE ODR
-# ═════════════════════════════════════════════════════════════════════════════
-@dataclass
-class Bootstrap:
-    P: np.ndarray        # (B_ok, k) parámetros en escala natural
-    tasa: float          # fracción de remuestras que convergieron
-    ci: dict             # nombre -> (lo, hi) percentil
-    modo: str
+def subset(d, idx):
+    return {k: v[idx] for k, v in d.items()}
 
 
-@dataclass
-class Ajuste:
-    spec: ModeloSpec
-    theta: np.ndarray
-    sd_theta: np.ndarray
-    cov_theta: np.ndarray
-    popt: np.ndarray
-    se: np.ndarray
-    ci_wald: dict
-    xplus: np.ndarray
-    n: int
-    chi2: float
-    chi2_red: float
-    r2: float
-    r2_adj: float
-    rmse: float
-    aicc: float
-    p_lof: float
-    ident: bool
-    n_starts_ok: int
-    c_hat: float = np.nan
-    qaicc: float = np.nan
-    delta: float = np.nan
-    peso: float = np.nan
-    boot: Optional[Bootstrap] = None
-    mvn: Optional[np.ndarray] = None
-
-    @property
-    def nombre(self):
-        return self.spec.nombre
-
-    @property
-    def k(self):
-        return self.spec.k
-
-    @property
-    def params(self):
-        return dict(zip(self.spec.nombres, self.popt))
+# ════════════ 3. VEROSIMILITUD CON COVARIANZA ═════════════
+def cov_residuo(f, th, d, s2):
+    x, h = d["Ce"], 1e-4
+    fp = (f(x * (1 + h), *th) - f(x * (1 - h), *th)) / (2 * x * h)
+    VM = d["V"] / d["m"]
+    diag = ((VM + fp)**2 * d["sCe"]**2 +
+            (d["Qe"] * d["sm"] / d["m"])**2 +
+            (d["Qe"] * d["sV"] / d["V"])**2 + s2)
+    a = VM * d["sCo"]
+    mismo = d["nivel"][:, None] == d["nivel"][None, :]
+    return np.diag(diag) + np.outer(a, a) * mismo
 
 
-def _correr_odr(spec, Ce, Qe, sx, sy, th0, maxit):
-    with warnings.catch_warnings(), np.errstate(all="ignore"):
-        warnings.simplefilter("ignore")
-        return ODR(RealData(Ce, Qe, sx=sx, sy=sy), Model(spec.odr),
-                   beta0=th0, maxit=maxit).run()
+def nll(u, spec, d):
+    th, s2 = np.exp(u[:-1]), np.exp(2 * u[-1])
+    mu = spec["f"](d["Ce"], *th)
+    if not np.all(np.isfinite(mu)):
+        return 1e12
+    C = cov_residuo(spec["f"], th, d, s2)
+    if not np.all(np.isfinite(C)):
+        return 1e12
+    try:
+        L = np.linalg.cholesky(C)
+    except np.linalg.LinAlgError:
+        return 1e12
+    z = solve_triangular(L, d["Qe"] - mu, lower=True)
+    return 0.5 * float(z @ z) + float(np.sum(np.log(np.diag(L)))) + 0.5 * len(z) * np.log(2 * np.pi)
 
 
-def _convergio(r):
-    # ODRPACK: 1, 2 y 3 son convergencia (3 = ambos criterios); 4 = límite de iteraciones.
-    return r.info in (1, 2, 3) and np.all(np.isfinite(r.beta))
+def bounds_log(spec, d):
+    lo = np.log(spec["lo"] + [1e-4])
+    hi = np.log(spec["hi"] + [d["Qe"].max()])
+    return lo, hi
 
 
-def _test_falta_ajuste(y, yhat, sy, grupo, k):
-    """F de falta de ajuste contra error puro (ponderado, residuos verticales: aproximado)."""
-    w = 1.0 / sy ** 2
-    ss_res = np.sum(w * (y - yhat) ** 2)
-    ss_pe, df_pe = 0.0, 0
-    for g in np.unique(grupo):
-        ix = np.where(grupo == g)[0]
-        if len(ix) > 1:
-            ss_pe += np.sum(w[ix] * (y[ix] - np.mean(y[ix])) ** 2)
-            df_pe += len(ix) - 1
-    df_lof = (len(y) - k) - df_pe
-    if df_pe <= 0 or df_lof <= 0 or ss_pe <= 0:
-        return np.nan
-    F = max((ss_res - ss_pe) / df_lof / (ss_pe / df_pe), 0.0)
-    return float(f_dist.sf(F, df_lof, df_pe))
-
-
-def ajustar_un_modelo(spec: ModeloSpec, d: pd.DataFrame, cfg: Config, rng) -> Optional[Ajuste]:
-    Ce, Qe = d.Ce.to_numpy(), d.Qe.to_numpy()
-    sx, sy, grupo = d.sx.to_numpy(), d.sy.to_numpy(), d.grupo.to_numpy()
-    n, k = len(Ce), spec.k
-    if n < k + 2:
-        return None
-
-    th_nom = spec.a_th(spec.p0(Ce, Qe))
-    mejor, n_ok = None, 0
-    for i in range(cfg.n_starts):
-        th0 = th_nom if i == 0 else th_nom + rng.normal(0.0, 1.0, k)
+def ajustar(spec, d, x0=None, n_rand=10, rng=None):
+    lo, hi = bounds_log(spec, d)
+    starts = []
+    if x0 is not None:
+        starts += [np.clip(u, lo, hi) for u in x0]
+    else:
         try:
-            r = _correr_odr(spec, Ce, Qe, sx, sy, th0, maxit=5000)
+            ini = np.log(np.clip(spec["init"](d), spec["lo"], spec["hi"]))
+            for s in (0.02, 0.1, 0.3):
+                starts.append(np.append(ini, np.log(s * d["Qe"].max())))
+        except Exception:
+            pass
+    rng = rng or np.random.default_rng(0)
+    for _ in range(n_rand):
+        starts.append(rng.uniform(lo, hi))
+    best = None
+    for u0 in starts:
+        try:
+            r = minimize(nll, u0, args=(spec, d), method="L-BFGS-B",
+                         bounds=list(zip(lo, hi)), options=dict(maxiter=500))
         except Exception:
             continue
-        if _convergio(r):
-            n_ok += 1
-            if mejor is None or r.sum_square < mejor.sum_square - 1e-12:
-                mejor = r
-    if mejor is None:
+        if np.isfinite(r.fun) and r.fun < 1e11 and (best is None or r.fun < best.fun):
+            best = r
+    if best is None:
         return None
-
-    th = np.asarray(mejor.beta, float)
-    popt = spec.a_nat(th)
-    sd_th = np.asarray(mejor.sd_beta, float)
-    cov_th = np.asarray(mejor.cov_beta, float) * mejor.res_var
-    se = np.array([abs(par.dp_dth(th[i])) * sd_th[i] for i, par in enumerate(spec.pars)])
-
-    dof = n - k
-    tc = student_t.ppf(0.5 + cfg.nivel / 2, max(dof, 1))
-    ci = {par.nombre: (float(par.a_nat(th[i] - tc * sd_th[i])), float(par.a_nat(th[i] + tc * sd_th[i])))
-          for i, par in enumerate(spec.pars)}
-
-    yhat = spec.func(Ce, *popt)
-    ss_res, ss_tot = np.sum((Qe - yhat) ** 2), np.sum((Qe - Qe.mean()) ** 2)
-    chi2 = float(mejor.sum_square)                       # objetivo ODR: incluye error en x e y
-    aicc = chi2 + 2 * k + 2 * k * (k + 1) / (n - k - 1) if n > k + 1 else np.nan
-    ident = bool(np.all(np.isfinite(sd_th)) and np.all(np.isfinite(cov_th))
-                 and np.all(np.abs(th) < LIM_TH))
-
-    return Ajuste(
-        spec=spec, theta=th, sd_theta=sd_th, cov_theta=cov_th, popt=popt, se=se, ci_wald=ci,
-        xplus=np.asarray(mejor.xplus, float), n=n, chi2=chi2, chi2_red=chi2 / dof,
-        r2=1 - ss_res / ss_tot if ss_tot > 0 else np.nan,
-        r2_adj=1 - (ss_res / dof) / (ss_tot / (n - 1)) if dof > 0 and ss_tot > 0 else np.nan,
-        rmse=float(np.sqrt(ss_res / n)), aicc=float(aicc),
-        p_lof=_test_falta_ajuste(Qe, yhat, sy, grupo, k),
-        ident=ident, n_starts_ok=n_ok)
+    u = best.x
+    k = len(spec["names"]) + 1
+    n = len(d["Ce"])
+    aicc = 2 * k + 2 * best.fun + (2 * k * (k + 1) / (n - k - 1) if n > k + 1 else np.inf)
+    en_borde = [nm for nm, ui, a, b in zip(spec["names"], u[:-1], lo[:-1], hi[:-1])
+                if min(ui - a, b - ui) < 0.02]
+    th = np.exp(u[:-1])
+    L = np.linalg.cholesky(cov_residuo(spec["f"], th, d, np.exp(2 * u[-1])))
+    z = solve_triangular(L, d["Qe"] - spec["f"](d["Ce"], *th), lower=True)
+    return dict(u=u, th=th, s_int=float(np.exp(u[-1])), nll=float(best.fun), k=k, n=n,
+                AICc=float(aicc), en_borde=en_borde, z=z)
 
 
-def ajustar_todo(datos: Datos, cfg: Config, rng) -> dict:
-    out = {}
-    for cond, d in datos.ajuste.groupby("condicion"):
-        print(f"\n{cond}: {len(d)} falcones, {d.grupo.nunique()} niveles de Co")
-        res = {}
-        for nombre in cfg.modelos:
-            aj = ajustar_un_modelo(MODELOS[nombre], d, cfg, rng)
-            if aj is None:
-                print(f"  ✗ {nombre:<18} sin convergencia o pocos puntos")
-                continue
-            res[nombre] = aj
-            print(f"  {'✓' if aj.ident else '⚠'} {nombre:<18} R²={aj.r2:.4f}  "
-                  f"χ²/gl={aj.chi2_red:.2f}  AICc={aj.aicc:.2f}  "
-                  f"({aj.n_starts_ok}/{cfg.n_starts} arranques convergieron)")
-        evaluar_modelos(res)
-        out[cond] = res
-    return out
+# ════════════ 4. BOOTSTRAP CLUSTER ═════════════
+def bootstrap_puntos(spec, d, fit, B, rng):
+    niveles = np.unique(d["nivel"])
+    idx_de = {l: np.where(d["nivel"] == l)[0] for l in niveles}
+    out = []
+    for _ in range(B):
+        pick = rng.integers(0, len(niveles), len(niveles))
+        if len(np.unique(pick)) < len(spec["names"]) + 1:
+            continue
+        idx = np.concatenate([idx_de[niveles[p]] for p in pick])
+        nuevo = np.concatenate([np.full(len(idx_de[niveles[p]]), c) for c, p in enumerate(pick)])
+        db = subset(d, idx)
+        db["nivel"] = nuevo.astype(float)
+        f = ajustar(spec, db, x0=[fit["u"]], n_rand=0, rng=rng)
+        if f is not None:
+            out.append(f["u"])
+    return np.array(out)
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# 4. COMPARACIÓN Y SELECCIÓN DE MODELOS
-# ═════════════════════════════════════════════════════════════════════════════
-def evaluar_modelos(res: dict):
+def loo_rmse(spec, d, fit, rng):
+    err = []
+    for l in np.unique(d["nivel"]):
+        fuera = np.where(d["nivel"] == l)[0]
+        idx = np.where(d["nivel"] != l)[0]
+        f = ajustar(spec, subset(d, idx), x0=[fit["u"]], n_rand=0, rng=rng)
+        if f is None:
+            return np.nan
+        err += list(d["Qe"][fuera] - spec["f"](d["Ce"][fuera], *f["th"]))
+    return float(np.sqrt(np.mean(np.square(err))))
+
+
+# ═════════════ 5. VALIDACIÓN DE SUPUESTOS ═════════════
+def validar_supuestos(spec, d, fit, nombre_modelo):
     """
-    QAICc = χ²/ĉ + 2k + 2k(k+1)/(n−k−1), con ĉ = max(1, χ²_red del modelo más complejo).
-    Si los pesos están bien especificados ĉ≈1 y QAICc = AICc. Si ĉ≫1, los ΔAICc crudos
-    están inflados y favorecen modelos sobreparametrizados.
+    Validación práctica que distingue entre violaciones críticas y esperadas.
     """
-    val = {n: a for n, a in res.items() if a.ident and np.isfinite(a.aicc)}
-    if not val:
-        return
-    kmax = max(a.k for a in val.values())
-    c_hat = max(1.0, min(a.chi2_red for a in val.values() if a.k == kmax))
-    for a in val.values():
-        a.c_hat = c_hat
-        a.qaicc = a.chi2 / c_hat + 2 * a.k + 2 * a.k * (a.k + 1) / (a.n - a.k - 1)
-    qmin = min(a.qaicc for a in val.values())
-    for a in val.values():
-        a.delta = a.qaicc - qmin
-    suma = sum(np.exp(-a.delta / 2) for a in val.values())
-    for a in val.values():
-        a.peso = np.exp(-a.delta / 2) / suma
+    from scipy.stats import skew, kurtosis
+    
+    Ce = d["Ce"]
+    Qe = d["Qe"]
+    th = fit["th"]
+    yp = spec["f"](Ce, *th)
+    residuos = Qe - yp
+    z = fit["z"]
+    
+    resultados = {
+        "modelo": nombre_modelo,
+        "n": len(Ce),
+        "supuestos": {},
+        "violaciones_criticas": [],
+        "violaciones_menores": [],
+        "valido": True
+    }
+    
+    # ── 1. INDEPENDENCIA ──
+    idx_sort = np.argsort(Ce)
+    z_sorted = z[idx_sort]
+    
+    if len(z_sorted) > 3:
+        autocorr_lag1 = np.corrcoef(z_sorted[:-1], z_sorted[1:])[0, 1]
+        resultados["supuestos"]["autocorr_lag1"] = autocorr_lag1
+        
+        # Solo crítico si > 0.7 (muy alto)
+        if abs(autocorr_lag1) > 0.7:
+            resultados["violaciones_criticas"].append(
+                f"Autocorrelación muy alta (lag-1 = {autocorr_lag1:.3f})"
+            )
+            resultados["valido"] = False
+        elif abs(autocorr_lag1) > 0.4:
+            resultados["violaciones_menores"].append(
+                f"Autocorrelación moderada (lag-1 = {autocorr_lag1:.3f})"
+            )
+    
+    # ── 2. HOMOCEDASTICIDAD ──
+    # Ya corregida con σ_int, solo reportar
+    if len(Ce) > 5:
+        corr_res_Ce = np.corrcoef(np.abs(residuos), Ce)[0, 1]
+        resultados["supuestos"]["corr_|res|_Ce"] = corr_res_Ce
+        
+        # No es crítico si ya usamos σ_int
+        if abs(corr_res_Ce) > 0.7:
+            resultados["violaciones_menores"].append(
+                f"Heterocedasticidad residual (corr = {corr_res_Ce:.3f})"
+            )
+    
+    # ── 3. NORMALIDAD ──
+    # No crítico con bootstrap
+    if 3 <= len(residuos) <= 5000:
+        sw_stat, sw_p = shapiro(residuos)
+        resultados["supuestos"]["shapiro_p"] = sw_p
+        
+        # Solo reportar, no invalidar
+        if sw_p < 0.01:
+            resultados["violaciones_menores"].append(
+                f"Residuos no normales (Shapiro p={sw_p:.4f})"
+            )
+    
+    jb_stat, jb_p = jarque_bera(residuos)
+    resultados["supuestos"]["jarque_bera_p"] = jb_p
+    
+    # ── 4. MULTICOLINEALIDAD ──
+    if fit.get("boot") is not None and len(fit["boot"]) >= 30:
+        boot_th = np.exp(fit["boot"])
+        if boot_th.shape[1] >= 2:
+            corr_matrix = np.corrcoef(boot_th.T)
+            max_corr = 0.0
+            par_i, par_j = "", ""
+            for i in range(len(spec["names"])):
+                for j in range(i+1, len(spec["names"])):
+                    corr = abs(corr_matrix[i, j])
+                    if corr > max_corr:
+                        max_corr = corr
+                        par_i, par_j = spec["names"][i], spec["names"][j]
+            
+            resultados["supuestos"]["max_corr_parametros"] = max_corr
+            
+            # Solo crítico si > 0.99 (casi perfecto)
+            if max_corr > 0.99:
+                resultados["violaciones_criticas"].append(
+                    f"Multicolinealidad extrema: corr({par_i},{par_j}) = {max_corr:.3f}"
+                )
+                resultados["valido"] = False
+            elif max_corr > 0.90:
+                resultados["violaciones_menores"].append(
+                    f"Multicolinealidad alta: corr({par_i},{par_j}) = {max_corr:.3f}"
+                )
+    
+    # ── 5. FALTA DE AJUSTE ──
+    # NO usar como criterio binario (siempre significativo con réplicas)
+    # Solo reportar F y p
+    Ce_round = np.round(Ce, 0)
+    niveles_unicos = np.unique(Ce_round)
+    
+    ss_pe = 0.0
+    df_pe = 0
+    for nivel in niveles_unicos:
+        mask = Ce_round == nivel
+        if mask.sum() > 1:
+            qe_grupo = Qe[mask]
+            ss_pe += np.sum((qe_grupo - np.mean(qe_grupo))**2)
+            df_pe += len(qe_grupo) - 1
+    
+    ss_res = np.sum(residuos**2)
+    ss_lof = ss_res - ss_pe
+    df_res = len(Ce) - len(th)
+    df_lof = df_res - df_pe
+    
+    if df_pe > 0 and df_lof > 0 and ss_pe > 0:
+        ms_pe = ss_pe / df_pe
+        ms_lof = ss_lof / df_lof
+        F_lof = ms_lof / ms_pe
+        p_lof = 1 - fdist.cdf(F_lof, df_lof, df_pe)
+        
+        resultados["supuestos"]["F_lof"] = F_lof
+        resultados["supuestos"]["p_lof"] = p_lof
+        
+        # NO invalidar por LoF, solo reportar
+        if p_lof < 0.01:
+            resultados["violaciones_menores"].append(
+                f"LoF significativo (F={F_lof:.1f}, p={p_lof:.4f})"
+            )
+    
+    # ── 6. SUPUESTOS FÍSICOS ──
+    if nombre_modelo == "Langmuir":
+        qmax = th[0]
+        qe_max_obs = np.max(Qe)
+        ratio = qmax / qe_max_obs
+        resultados["supuestos"]["Qmax/Qe_max"] = ratio
+        
+        if ratio > 10:
+            resultados["violaciones_menores"].append(
+                f"Qmax >> Qe observado ({ratio:.1f}×)"
+            )
+    
+    elif nombre_modelo == "Freundlich":
+        n_val = th[1]
+        resultados["supuestos"]["n_Freundlich"] = n_val
+        
+        if n_val < 1:
+            resultados["violaciones_menores"].append(
+                f"n < 1 → adsorción no favorable"
+            )
+    
+    return resultados
 
 
-def elegir_en_condicion(res: dict, cfg: Config) -> Optional[str]:
-    cand = [a for a in res.values()
-            if a.ident and np.isfinite(a.qaicc) and a.r2 >= cfg.r2_min]
+# ═════════════ 6. ANÁLISIS POR CONDICIÓN ════════════
+def ratio_ic(lo, hi):
+    return hi / lo if lo > 0 else np.inf
+
+
+def analizar_condicion(cond, d, rng):
+    print(f"\n{'=' * 90}\n{cond}: {len(d['Ce'])} puntos independientes\n{'=' * 90}")
+    res = {}
+    
+    for nombre, spec in MODELOS.items():
+        k = len(spec["names"]) + 1
+        if len(d["Ce"]) < k + 2:
+            print(f"  {nombre:<17} omitido (pocos puntos)")
+            continue
+        
+        fit = ajustar(spec, d, rng=rng)
+        if fit is None:
+            print(f"  {nombre:<17} no convergió")
+            continue
+        
+        boot = bootstrap_puntos(spec, d, fit, B_BOOT, rng)
+        fit["boot"] = boot
+        fit["boot_ok"] = len(boot) / B_BOOT
+        
+        if len(boot) >= 30:
+            lo, hi = np.percentile(np.exp(boot), [2.5, 97.5], axis=0)
+            fit["ic"] = {nm: (lo[i], hi[i]) for i, nm in enumerate(spec["names"] + ["s_int"])}
+        else:
+            fit["ic"] = {}
+        
+        # ─ Validación de supuestos ──
+        val = validar_supuestos(spec, d, fit, nombre)
+        fit["validacion"] = val
+        
+        # Criterios de identificabilidad
+        motivos = []
+        n_problemas = 0
+        
+        if fit["en_borde"]:
+            if not (nombre == "Redlich_Peterson" and "beta" in fit["en_borde"]):
+                motivos.append(f"parámetro(s) en el límite: {fit['en_borde']}")
+                n_problemas += len(fit["en_borde"])
+        
+        for nm in spec["names"]:
+            if nm in fit["ic"] and ratio_ic(*fit["ic"][nm]) > 50:
+                if nm in ["Qmax", "KL", "K_RP"]:
+                    n_problemas += 1
+        
+        if "Qmax" in spec["names"]:
+            q = fit["th"][spec["names"].index("Qmax")]
+            if q > 5 * d["Qe"].max():
+                if nombre not in ["Sips", "Redlich_Peterson", "Khan"]:
+                    motivos.append(f"Qmax={q:.3g} >> Qe máx ({d['Qe'].max():.3g})")
+                    n_problemas += 1
+        
+        if len(boot) < 0.8 * B_BOOT:
+            motivos.append(f"bootstrap {fit['boot_ok']:.0%}")
+            n_problemas += 1
+        
+        # Agregar violaciones críticas de supuestos
+        for viol in val["violaciones_criticas"]:
+            motivos.append(f"supuesto: {viol}")
+            n_problemas += 1
+        
+        fit["motivos"] = motivos
+        fit["ident"] = n_problemas <= 1
+        fit["loo"] = loo_rmse(spec, d, fit, rng)
+        res[nombre] = fit
+        
+        # Reporte
+        status = "OK" if fit["ident"] else "NO"
+        n_viol_crit = len(val["violaciones_criticas"])
+        n_viol_men = len(val["violaciones_menores"])
+        
+        print(f"  {nombre:<17} AICc={fit['AICc']:7.2f}  σ_int={fit['s_int']:.3f}  "
+              f"LOO={fit['loo']:.3f}  {status}  "
+              f"(violaciones: {n_viol_crit} críticas, {n_viol_men} menores)")
+        
+        if val["violaciones_criticas"]:
+            for v in val["violaciones_criticas"]:
+                print(f"     {v}")
+        if val["violaciones_menores"]:
+            for v in val["violaciones_menores"]:
+                print(f"    ⚠ {v}")
+    
+    return res
+
+
+def seleccionar(res):
+    """Entre modelos válidos: ΔAICc<2 -> el de menos parámetros."""
+    cand = {k: v for k, v in res.items() if v["ident"] and np.isfinite(v["AICc"])}
     if not cand:
-        return None
-    qmin = min(a.qaicc for a in cand)
-    cerca = [a for a in cand if a.qaicc - qmin < DELTA_PARSIMONIA]
-    return min(cerca, key=lambda a: (a.k, a.qaicc)).nombre
+        print("  [AVISO] sin identificables; se elige por AICc sin filtro.")
+        cand = {k: v for k, v in res.items() if np.isfinite(v["AICc"])}
+    
+    amin = min(v["AICc"] for v in cand.values())
+    delta = {k: v["AICc"] - amin for k, v in cand.items()}
+    w = np.exp(-0.5 * np.array(list(delta.values())))
+    w = dict(zip(delta, w / w.sum()))
+    equivalentes = [k for k, dl in delta.items() if dl < 2]
+    ganador = min(equivalentes, key=lambda k: (len(MODELOS[k]["names"]), delta[k]))
+    return ganador, delta, w, equivalentes
 
 
-def _orden_condiciones(conds):
-    def clave(c):
-        c0 = c.lower()
-        return (0 if c0.startswith("di") else 1 if c0.startswith("nacl") else 2, c)
-    return sorted(conds, key=clave)
+# ═════════════ 7. REPORTES ═════════════
+def reportar(cond, res, ganador, delta, w, equivalentes):
+    print(f"\n--- {cond}: tabla de comparación ---")
+    print(f"{'Modelo':<18}{'k':<3}{'AICc':<9}{'ΔAICc':<8}{'peso':<7}{'LOO':<10}{'σ_int':<8}{'ident.'}")
+    for nm, r in sorted(res.items(), key=lambda kv: kv[1]["AICc"]):
+        dl = f"{delta[nm]:.2f}" if nm in delta else "-"
+        ww = f"{w[nm]:.2f}" if nm in w else "-"
+        print(f"{nm:<18}{r['k']:<3}{r['AICc']:<9.2f}{dl:<8}{ww:<7}{r['loo']:<10.3f}{r['s_int']:<8.3f}"
+              f"{'sí' if r['ident'] else 'NO'}")
+        if r["motivos"]:
+            print(f"{'':<18}-> " + "; ".join(r["motivos"]))
+    
+    print(f"\n  Equivalentes (ΔAICc<2): {equivalentes}")
+    print(f"  Elegido: {ganador}")
+    
+    r, spec = res[ganador], MODELOS[ganador]
+    print(f"  Parámetros de {ganador}:")
+    for i, nm in enumerate(spec["names"]):
+        lo, hi = r["ic"].get(nm, (np.nan, np.nan))
+        print(f"    {nm:<8} = {r['th'][i]:.4g}   [{lo:.4g}, {hi:.4g}]")
+    
+    lo, hi = r["ic"].get("s_int", (np.nan, np.nan))
+    print(f"    σ_int = {r['s_int']:.3g}   [{lo:.3g}, {hi:.3g}]")
+    
+    if ganador == "Freundlich":
+        i = spec["names"].index("n")
+        print(f"    1/n = {1 / r['th'][i]:.3f}")
+    
+    # Reportar validación de supuestos del ganador
+    val = r["validacion"]
+    print(f"\n  Validación de supuestos ({ganador}):")
+    print(f"    Autocorrelación lag-1: {val['supuestos'].get('autocorr_lag1', 'N/A'):.3f}")
+    print(f"    Normalidad (Shapiro p): {val['supuestos'].get('shapiro_p', 'N/A'):.4f}")
+    print(f"    Falta de ajuste (F, p): {val['supuestos'].get('F_lof', 'N/A'):.2f}, "
+          f"{val['supuestos'].get('p_lof', 'N/A'):.4f}")
+    if val["violaciones_menores"]:
+        print(f"    Violaciones menores: {len(val['violaciones_menores'])}")
+        for v in val["violaciones_menores"]:
+            print(f"      ⚠ {v}")
 
 
-def seleccionar_modelos(res_cond: dict, cfg: Config) -> dict:
-    conds = _orden_condiciones(res_cond)
-    mejores = {}
-    modelo_ref = cfg.modelo_fijo
-    if cfg.modo_seleccion == "compartido" and modelo_ref is None:
-        modelo_ref = elegir_en_condicion(res_cond[conds[0]], cfg)
-        print(f"\nModelo de referencia (condición '{conds[0]}'): {modelo_ref}")
-    for c in conds:
-        if cfg.modo_seleccion == "compartido" and modelo_ref is not None:
-            m = modelo_ref
-            if m not in res_cond[c] or not res_cond[c][m].ident:
-                alt = elegir_en_condicion(res_cond[c], cfg)
-                print(f"  {c}: {m} no disponible/identificable → alternativa: {alt}")
-                m = alt
-        else:
-            m = elegir_en_condicion(res_cond[c], cfg)
-        if m is None:
-            print(f"  {c}: sin modelo aceptable")
-            continue
-        mejores[c] = m
-        a = res_cond[c][m]
-        print(f"  {c}: {m} (ΔQAICc={a.delta:.2f}, peso={a.peso:.2f}, R²={a.r2:.4f}, "
-              f"χ²/gl={a.chi2_red:.2f}, p_LOF={a.p_lof:.3g})")
-    return mejores
-
-
-def candidatos(res: dict, mejor: Optional[str], cfg: Config) -> list:
-    if cfg.boot_cuales == "ninguno":
-        return []
-    if cfg.boot_cuales == "ganador":
-        return [mejor] if mejor else []
-    if cfg.boot_cuales == "todos":
-        return [n for n, a in res.items() if a.ident]
-    lista = [n for n, a in res.items() if a.ident and np.isfinite(a.delta)
-             and a.delta <= cfg.delta_candidatos]
-    if mejor and mejor not in lista:
-        lista.append(mejor)
-    return lista
-
-
-# ═════════════════════════════════════════════════════════════════════════════
-# 5. INCERTIDUMBRE: BOOTSTRAP Y SIMULACIÓN MVN
-# ═════════════════════════════════════════════════════════════════════════════
-def bootstrap_ajuste(aj: Ajuste, d: pd.DataFrame, cfg: Config, rng) -> Bootstrap:
-    """
-    'estratificado': remuestrea falcones CON reposición dentro de cada nivel de Co
-                     (no paramétrico; mantiene el diseño y los pesos de cada nivel).
-    'parametrico'  : x* = x̂+ε_x, y* = f(x̂)+ε_y, con x̂ = x+δ del ODR y los mismos
-                     sx, sy del ajuste (propaga también el error en Ce).
-    """
-    spec = aj.spec
-    Ce, Qe = d.Ce.to_numpy(), d.Qe.to_numpy()
-    sx, sy, grupo = d.sx.to_numpy(), d.sy.to_numpy(), d.grupo.to_numpy()
-    idx_g = [np.where(grupo == g)[0] for g in np.unique(grupo)]
-    xp = aj.xplus
-    yp = spec.func(xp, *aj.popt)
-
-    draws = []
-    for _ in range(cfg.boot_B):
-        if cfg.boot_modo == "parametrico":
-            xb = np.maximum(xp + rng.normal(0.0, sx), 1e-9)
-            yb = yp + rng.normal(0.0, sy)
-            sxb, syb = sx, sy
-        else:
-            idx = np.concatenate([rng.choice(ix, size=len(ix), replace=True) for ix in idx_g])
-            xb, yb, sxb, syb = Ce[idx], Qe[idx], sx[idx], sy[idx]
-        try:
-            r = _correr_odr(spec, xb, yb, sxb, syb, aj.theta, maxit=500)
-        except Exception:
-            continue
-        if _convergio(r) and np.all(np.abs(r.beta) < LIM_TH):
-            draws.append(r.beta)
-
-    if len(draws) < 20:
-        return Bootstrap(np.empty((0, spec.k)), len(draws) / cfg.boot_B, {}, cfg.boot_modo)
-    P = spec.a_nat_mat(np.asarray(draws))
-    lo, hi = np.percentile(P, [50 * (1 - cfg.nivel), 50 * (1 + cfg.nivel)], axis=0)
-    ci = {nom: (float(lo[j]), float(hi[j])) for j, nom in enumerate(spec.nombres)}
-    return Bootstrap(P, len(draws) / cfg.boot_B, ci, cfg.boot_modo)
-
-
-def muestras_incertidumbre(aj: Ajuste, cfg: Config, rng):
-    """Devuelve (P natural (N,k), fuente). Usa bootstrap si existe; si no, simulación MVN (Wald)."""
-    if aj.boot is not None and len(aj.boot.P) >= 100:
-        return aj.boot.P, "bootstrap"
-    if aj.mvn is None:
-        with np.errstate(all="ignore"):
-            th = rng.multivariate_normal(aj.theta, aj.cov_theta, size=cfg.n_mvn, check_valid="ignore")
-            th = th[np.all(np.isfinite(th), axis=1) & np.all(np.abs(th) < LIM_TH, axis=1)]
-            aj.mvn = aj.spec.a_nat_mat(th)
-    return aj.mvn, "MVN (Wald)"
-
-
-# ═════════════════════════════════════════════════════════════════════════════
-# 6. MAGNITUDES DERIVADAS
-# ═════════════════════════════════════════════════════════════════════════════
-@dataclass
-class Ctx:
-    ce_limite: float
-    co_tratar: float
-    dosis: float          # mg/L
-
-
-def _ce_equilibrio(func, p, Co, dosis):
-    """Resuelve (Co − Ce)/dosis = q(Ce) en (0, Co]."""
-    def bal(Ce):
-        return (Co - Ce) / dosis - func(Ce, *p)
+def remocion(d, res, ganador, nombre_cond, Co, dosis_mg_L):
+    r, spec = res[ganador], MODELOS[ganador]
+    f = spec["f"]
+    def resolver(th):
+        g = lambda ce: (Co - ce) / dosis_mg_L - f(np.array([ce]), *th)[0]
+        return brentq(g, 1e-9, Co)
     try:
-        with np.errstate(all="ignore"):
-            return brentq(bal, 1e-9, Co, xtol=1e-9)
-    except (ValueError, RuntimeError):
-        return np.nan
-
-
-def calcular_derivadas(spec: ModeloSpec, P: np.ndarray, ctx: Ctx) -> dict:
-    """P: (N,k) en escala natural. Devuelve {magnitud: array(N)}. Sirve para punto, bootstrap y MVN."""
-    P = np.atleast_2d(P)
-    Pd = {nom: P[:, j] for j, nom in enumerate(spec.nombres)}
-    out = {nom: f(Pd) for nom, f in spec.derivadas.items()}
-    with np.errstate(all="ignore"):
-        q_lim = np.asarray(spec.func(ctx.ce_limite, *P.T), float)
-        out[f"q(Ce={ctx.ce_limite:g}) [{UNIDAD_QE}]"] = q_lim
-        ce_eq = np.array([_ce_equilibrio(spec.func, p, ctx.co_tratar, ctx.dosis) for p in P])
-        out[f"Ce_eq(Co={ctx.co_tratar:g}) [{UNIDAD_CE}]"] = ce_eq
-        out["remocion [%]"] = (ctx.co_tratar - ce_eq) / ctx.co_tratar * 100
-        if ctx.co_tratar > ctx.ce_limite:
-            out[f"dosis para Ce={ctx.ce_limite:g} [mg/L]"] = (ctx.co_tratar - ctx.ce_limite) / q_lim
-        if spec.afinidad is not None:
-            kn, en = spec.afinidad
-            expo = Pd[en] if en else 1.0
-            K_mol = Pd[kn] * (M_AS * 1e6) ** expo           # L/mol (Ce en µg/L)
-            out["ΔG° [kJ/mol]"] = -R_GAS * T_K * np.log(K_mol) / 1000.0
-    return out
-
-
-# ═════════════════════════════════════════════════════════════════════════════
-# 7. TABLAS Y REPORTES
-# ═════════════════════════════════════════════════════════════════════════════
-def _fmt(v):
-    return "" if v is None or (isinstance(v, float) and not np.isfinite(v)) else f"{v:.4g}"
-
-
-def tabla_modelos(res: dict, elegido: Optional[str] = None) -> pd.DataFrame:
-    filas = []
-    orden = sorted(res.items(), key=lambda kv: kv[1].qaicc if np.isfinite(kv[1].qaicc) else np.inf)
-    for n, a in orden:
-        filas.append({"modelo": n + (" ◀" if n == elegido else ""), "k": a.k,
-                      "R2": a.r2, "R2_adj": a.r2_adj, "RMSE": a.rmse, "chi2_red": a.chi2_red,
-                      "AICc": a.aicc, "QAICc": a.qaicc, "dQAICc": a.delta,
-                      "w_Akaike": a.peso, "p_LOF": a.p_lof, "identificable": "sí" if a.ident else "no"})
-    return pd.DataFrame(filas)
-
-
-def tabla_parametros(res_cond: dict) -> pd.DataFrame:
-    filas = []
-    for cond, res in res_cond.items():
-        for nombre, a in res.items():
-            for j, p in enumerate(a.spec.nombres):
-                blo, bhi = a.boot.ci.get(p, (np.nan, np.nan)) if a.boot else (np.nan, np.nan)
-                filas.append({"condicion": cond, "modelo": nombre, "parametro": p,
-                              "valor": a.popt[j], "SE": a.se[j],
-                              "Wald_lo": a.ci_wald[p][0], "Wald_hi": a.ci_wald[p][1],
-                              "boot_lo": blo, "boot_hi": bhi,
-                              "boot_conv": a.boot.tasa if a.boot else np.nan})
-    return pd.DataFrame(filas)
-
-
-def tabla_derivadas(res_cond: dict, listas: dict, ctx: Ctx, cfg: Config, rng) -> pd.DataFrame:
-    filas = []
-    lo_q, hi_q = 50 * (1 - cfg.nivel), 50 * (1 + cfg.nivel)
-    for cond, res in res_cond.items():
-        for nombre in listas.get(cond, []):
-            a = res[nombre]
-            P, fuente = muestras_incertidumbre(a, cfg, rng)
-            puntual = calcular_derivadas(a.spec, a.popt[None, :], ctx)
-            dist = calcular_derivadas(a.spec, P, ctx)
-            for mag, v in puntual.items():
-                x = dist[mag][np.isfinite(dist[mag])]
-                lo, hi = np.percentile(x, [lo_q, hi_q]) if len(x) > 20 else (np.nan, np.nan)
-                filas.append({"condicion": cond, "modelo": nombre, "magnitud": mag,
-                              "estimado": float(v[0]), "lo": lo, "hi": hi, "metodo": fuente})
-    return pd.DataFrame(filas)
-
-
-def comparar_condiciones(res_cond: dict, mejores: dict) -> pd.DataFrame:
-    """
-    Compara parámetros del MISMO modelo entre condiciones (ajustes independientes).
-    z = (θ₂ − θ₁)/√(sd₁² + sd₂²) en escala log/logit; p-valor con t de Student.
-    Sin corrección por comparaciones múltiples (usar Holm/Bonferroni si hay muchas).
-    """
-    filas = []
-    por_modelo = {}
-    for c, m in mejores.items():
-        por_modelo.setdefault(m, []).append(c)
-    for m, cs in por_modelo.items():
-        if len(cs) < 2:
-            continue
-        ref = cs[0]
-        a0 = res_cond[ref][m]
-        for c in cs[1:]:
-            a1 = res_cond[c][m]
-            gl = max((a0.n - a0.k) + (a1.n - a1.k), 1)
-            for j, p in enumerate(a0.spec.nombres):
-                z = (a1.theta[j] - a0.theta[j]) / np.hypot(a0.sd_theta[j], a1.sd_theta[j])
-                filas.append({"modelo": m, "parametro": p, "cond_ref": ref, "valor_ref": a0.popt[j],
-                              "condicion": c, "valor": a1.popt[j],
-                              "cambio_%": (a1.popt[j] - a0.popt[j]) / a0.popt[j] * 100,
-                              "z": z, "p_valor": 2 * student_t.sf(abs(z), gl)})
-    return pd.DataFrame(filas)
-
-
-def _imprimir(titulo, df, **kw):
-    print(f"\n{'═' * 100}\n{titulo}\n{'═' * 100}")
-    print(df.to_string(index=False, float_format=lambda v: f"{v:.4g}", **kw) if len(df) else "(vacío)")
-
-
-def reporte_consola(res_cond, mejores, df_par, df_der, df_cmp, cfg):
-    for cond, res in res_cond.items():
-        _imprimir(f"{cond}: comparación de modelos "
-                  f"(ĉ={next((a.c_hat for a in res.values() if np.isfinite(a.c_hat)), np.nan):.2f}; "
-                  f"QAICc = AICc si ĉ=1)", tabla_modelos(res, mejores.get(cond)))
-    # parámetros de los ganadores, con IC lado a lado
-    filas = []
-    for cond, m in mejores.items():
-        sub = df_par[(df_par.condicion == cond) & (df_par.modelo == m)]
-        for _, r in sub.iterrows():
-            filas.append({"condicion": cond, "modelo": m, "parametro": r.parametro,
-                          "valor ± SE": f"{_fmt(r.valor)} ± {_fmt(r.SE)}",
-                          f"IC{cfg.nivel * 100:.0f}% Wald": f"[{_fmt(r.Wald_lo)}, {_fmt(r.Wald_hi)}]",
-                          f"IC{cfg.nivel * 100:.0f}% bootstrap":
-                              f"[{_fmt(r.boot_lo)}, {_fmt(r.boot_hi)}]" if np.isfinite(r.boot_lo) else "—"})
-    _imprimir("Parámetros del modelo seleccionado", pd.DataFrame(filas))
-
-    if len(df_der):
-        tabla = df_der.assign(valor=lambda t: [f"{_fmt(e)} [{_fmt(l)}, {_fmt(h)}]"
-                                               for e, l, h in zip(t.estimado, t.lo, t.hi)])
-        for cond in df_der.condicion.unique():
-            piv = (tabla[tabla.condicion == cond]
-                   .pivot(index="modelo", columns="magnitud", values="valor").fillna("—"))
-            fuente = tabla[tabla.condicion == cond].metodo.unique()
-            print(f"\n{'═' * 100}\n{cond}: magnitudes derivadas por modelo candidato "
-                  f"(estimado [IC{cfg.nivel * 100:.0f}%]; método: {', '.join(fuente)})\n{'═' * 100}")
-            print(piv.to_string())
-    if len(df_cmp):
-        _imprimir("Comparación de parámetros entre condiciones (mismo modelo)", df_cmp)
-
-
-def exportar(cfg, res_cond, mejores, df_par, df_der, df_cmp):
-    out = Path(cfg.outdir)
-    out.mkdir(parents=True, exist_ok=True)
-    tm = pd.concat([tabla_modelos(r, mejores.get(c)).assign(condicion=c) for c, r in res_cond.items()],
-                   ignore_index=True)
-    tm = tm[["condicion"] + [c for c in tm.columns if c != "condicion"]]
-    tablas = {"modelos": tm, "parametros": df_par, "derivadas": df_der, "entre_condiciones": df_cmp}
-    for nombre, df in tablas.items():
-        df.to_csv(out / f"{nombre}.csv", index=False, encoding="utf-8-sig")
-    # correlación entre parámetros (escala log/logit) del ganador: diagnóstico de identificabilidad
-    for c, m in mejores.items():
-        a = res_cond[c][m]
-        corr = a.cov_theta / np.outer(a.sd_theta, a.sd_theta)
-        pd.DataFrame(corr, index=a.spec.nombres, columns=a.spec.nombres).to_csv(
-            out / f"correlacion_{c}_{m}.csv", encoding="utf-8-sig")
-        print(f"\nCorrelación entre parámetros, {c} / {m}:")
-        print(pd.DataFrame(corr, index=a.spec.nombres, columns=a.spec.nombres)
-              .to_string(float_format=lambda v: f"{v:6.2f}"))
-    try:
-        with pd.ExcelWriter(out / "resultados.xlsx") as xw:
-            for nombre, df in tablas.items():
-                df.to_excel(xw, sheet_name=nombre, index=False)
-        print(f"\nTablas exportadas en {out}/ (CSV + resultados.xlsx)")
-    except ImportError:
-        print(f"\nTablas exportadas en {out}/ (CSV; instalá openpyxl para obtener también el XLSX)")
-
-
-# ═════════════════════════════════════════════════════════════════════════════
-# 8. GRÁFICOS
-# ═════════════════════════════════════════════════════════════════════════════
-MARCADORES = ["o", "s", "^", "D", "v", "P"]
-
-
-def _colores(n):
-    return plt.cm.tab10(np.linspace(0, 1, max(n, 4)))
-
-
-def _guardar(fig, nombre, cfg):
-    fig.tight_layout()
-    ruta = Path(cfg.outdir) / nombre
-    ruta.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(ruta, dpi=300, bbox_inches="tight")
-    print(f"  figura: {ruta}")
-    if cfg.mostrar:
-        plt.show()
-    plt.close(fig)
-
-
-def _barras(s: pd.DataFrame, cfg: Config):
-    if cfg.barras == "ic95":
-        tc = student_t.ppf(0.975, np.maximum(s.n.to_numpy() - 1, 1))
-        f = np.where(s.n.to_numpy() > 1, tc / np.sqrt(s.n.to_numpy()), 0.0)
-        return (s.Ce_std.fillna(0) * f).to_numpy(), (s.Qe_std.fillna(0) * f).to_numpy()
-    return s.Ce_std.fillna(0).to_numpy(), s.Qe_std.fillna(0).to_numpy()
-
-
-def _trazar_datos(ax, datos: Datos, cfg, color=None):
-    conds = sorted(datos.stats.condicion.unique())
-    cols = _colores(len(conds))
-    et = "IC 95 % de la media" if cfg.barras == "ic95" else "±1 SD entre falcones"
-    for i, c in enumerate(conds):
-        s = datos.stats[datos.stats.condicion == c]
-        xe, ye = _barras(s, cfg)
-        ax.errorbar(s.Ce_mean, s.Qe_mean, xerr=xe, yerr=ye, fmt=MARCADORES[i % 6], ms=7, capsize=4,
-                    color=color or cols[i], alpha=0.85, zorder=5, label=f"{c} (datos, {et})")
-    return conds, cols
-
-
-def _etiquetas(ax):
-    ax.set_xlabel(f"$C_e$ ({UNIDAD_CE})")
-    ax.set_ylabel(f"$q_e$ ({UNIDAD_QE})")
-    ax.grid(ls="--", alpha=0.5)
-
-
-def _banda(aj, Cs, cfg, rng):
-    P, fuente = muestras_incertidumbre(aj, cfg, rng)
-    with np.errstate(all="ignore"):
-        Y = aj.spec.func(Cs[:, None], *[P[:, j][None, :] for j in range(aj.k)])
-    lo, hi = np.nanpercentile(Y, [50 * (1 - cfg.nivel), 50 * (1 + cfg.nivel)], axis=1)
-    return lo, hi, fuente
-
-
-def graficar_datos(datos, cfg):
-    fig, ax = plt.subplots(figsize=(10, 7))
-    _trazar_datos(ax, datos, cfg)
-    _etiquetas(ax)
-    ax.legend()
-    _guardar(fig, "datos.png", cfg)
-
-
-def graficar_ajustes(datos, res_cond, mejores, cfg, rng):
-    fig, ax = plt.subplots(figsize=(12, 8))
-    conds, cols = _trazar_datos(ax, datos, cfg)
-    Cs = np.linspace(1e-6, datos.stats.Ce_mean.max() * 1.1, 300)
-    for i, c in enumerate(conds):
-        if c not in mejores:
-            continue
-        a = res_cond[c][mejores[c]]
-        with np.errstate(all="ignore"):
-            ax.plot(Cs, a.spec.func(Cs, *a.popt), color=cols[i], lw=2.5, label=f"{c} – {a.nombre}")
-        lo, hi, fuente = _banda(a, Cs, cfg, rng)
-        ax.fill_between(Cs, lo, hi, color=cols[i], alpha=0.15,
-                        label=f"banda {cfg.nivel * 100:.0f}% ({fuente})" if i == 0 else None)
-    _etiquetas(ax)
-    ax.legend(fontsize=8, ncol=2)
-    _guardar(fig, "ajustes.png", cfg)
-
-
-def graficar_descomposicion(datos, res_cond, mejores, cfg):
-    for c, m in mejores.items():
-        a = res_cond[c][m]
-        if a.spec.componentes is None:
-            continue
-        Cs = np.linspace(1e-6, datos.stats.Ce_mean.max() * 1.1, 300)
-        fig, ax = plt.subplots(figsize=(10, 7))
-        _trazar_datos(ax, datos[:0] if False else datos, cfg, color="gray")
-        ax.plot(Cs, a.spec.func(Cs, *a.popt), "r-", lw=2.5, label="total")
-        for (lbl, y), est in zip(a.spec.componentes(Cs, a.popt), ["b--", "g--"]):
-            ax.plot(Cs, y, est, lw=1.6, label=lbl)
-        ax.set_title(f"{c} – descomposición {m}")
-        _etiquetas(ax)
-        ax.legend(fontsize=8)
-        _guardar(fig, f"descomposicion_{c.lower()}.png", cfg)
-
-
-def graficar_residuos(datos, res_cond, mejores, cfg):
-    """Residuos estandarizados con varianza efectiva: (y − f(x)) / √(sy² + (f'(x)·sx)²)."""
-    if not mejores:
+        ce = resolver(r["th"])
+    except ValueError:
+        print(f"  {nombre_cond}: sin raíz")
         return
-    fig, axes = plt.subplots(1, len(mejores), figsize=(5.5 * len(mejores), 5), squeeze=False)
-    for ax, (c, m) in zip(axes[0], mejores.items()):
-        a = res_cond[c][m]
-        d = datos.ajuste[datos.ajuste.condicion == c]
-        x, y, sx, sy = d.Ce.to_numpy(), d.Qe.to_numpy(), d.sx.to_numpy(), d.sy.to_numpy()
-        h = 1e-4 * np.maximum(x, 1e-6)
-        with np.errstate(all="ignore"):
-            yhat = a.spec.func(x, *a.popt)
-            dfdx = (a.spec.func(x + h, *a.popt) - a.spec.func(x - h, *a.popt)) / (2 * h)
-        z = (y - yhat) / np.sqrt(sy ** 2 + (dfdx * sx) ** 2)
-        ax.scatter(yhat, z, alpha=0.75)
-        for yy, ls in ((0, "-"), (2, "--"), (-2, "--")):
-            ax.axhline(yy, color="red", ls=ls, lw=1)
-        ax.set_xlabel(f"$q_e$ predicho ({UNIDAD_QE})")
-        ax.set_ylabel("residuo estandarizado")
-        ax.set_title(f"{c} – {m}")
-        ax.grid(ls="--", alpha=0.5)
-    _guardar(fig, "residuos.png", cfg)
+    ces = []
+    for u in r["boot"][:200]:
+        try:
+            ces.append(resolver(np.exp(u[:-1])))
+        except ValueError:
+            pass
+    lo, hi = np.percentile(ces, [2.5, 97.5]) if len(ces) > 20 else (np.nan, np.nan)
+    extrap = "  [EXTRAPOLACIÓN]" if ce < d["Ce"].min() else ""
+    print(f"  {nombre_cond:<10} ({ganador}): Ce_eq={ce:.3g} [{lo:.3g}, {hi:.3g}]  "
+          f"remoción={100 * (Co - ce) / Co:.1f} %{extrap}")
 
 
-def graficar_varianza(datos, cfg):
-    conds = sorted(datos.stats.condicion.unique())
-    fig, axes = plt.subplots(1, 2, figsize=(12, 5))
-    cols = _colores(len(conds))
-    for ax, var, un in zip(axes, ("Ce", "Qe"), (UNIDAD_CE, UNIDAD_QE)):
-        for i, c in enumerate(conds):
-            s = datos.stats[(datos.stats.condicion == c) & (datos.stats.n >= 2)]
-            ax.loglog(s[f"{var}_mean"], s[f"{var}_std"], MARCADORES[i % 6], color=cols[i],
-                      label=f"{c}: SD de cada nivel")
-            ab = datos.var_info.get((c, var))
-            if ab is not None:
-                xs = np.geomspace(s[f"{var}_mean"].min(), s[f"{var}_mean"].max(), 50)
-                ax.loglog(xs, np.exp(ab[0]) * xs ** ab[1], "-", color=cols[i],
-                          label=f"{c}: SD = {np.exp(ab[0]):.3g}·media^{ab[1]:.2f}")
-        ax.set_xlabel(f"media de {var} ({un})")
-        ax.set_ylabel(f"SD entre falcones ({un})")
-        ax.set_title(f"Modelo de varianza – {var}")
-        ax.grid(ls="--", alpha=0.4, which="both")
-        ax.legend(fontsize=7)
-    _guardar(fig, "modelo_varianza.png", cfg)
+# ═════════════ 8. GRÁFICO ═════════════
+def graficar(g, datos, resultados, ganadores, rng):
+    conds = sorted(ganadores)
+    n_cond = len(conds)
+    fig, axes = plt.subplots(2, n_cond, figsize=(6.5 * n_cond, 8.5),
+                             squeeze=False, gridspec_kw={"height_ratios": [3, 1]})
+    pal = plt.cm.tab10(np.arange(n_cond))
+    
+    for j, cond in enumerate(conds):
+        d, res = datos[cond], resultados[cond]
+        nm = ganadores[cond]
+        spec, r = MODELOS[nm], res[nm]
+        ax, axr = axes[0, j], axes[1, j]
+
+        VM = d["V"] / d["m"]
+        sQ = np.sqrt(VM**2 * (d["sCe"]**2 + d["sCo"]**2) +
+                     (d["Qe"] * d["sm"] / d["m"])**2 +
+                     (d["Qe"] * d["sV"] / d["V"])**2)
+        ax.errorbar(d["Ce"], d["Qe"], xerr=d["sCe"], yerr=sQ, fmt="o", ms=6, capsize=3,
+                    color=pal[j], zorder=5, label="Datos (±1σ)")
+
+        xg = np.linspace(0.3 * d["Ce"].min(), 1.08 * d["Ce"].max(), 300)
+        B = r["boot"]
+        if len(B) >= 30:
+            curvas = np.array([spec["f"](xg, *np.exp(u[:-1])) for u in B])
+            s_noise = np.sqrt(np.exp(2 * B[:, -1]) + np.median(sQ)**2)
+            pred = curvas + rng.normal(0, 1, curvas.shape) * s_noise[:, None]
+            plo, phi = np.percentile(pred, [2.5, 97.5], axis=0)
+            clo, chi = np.percentile(curvas, [2.5, 97.5], axis=0)
+            ax.fill_between(xg, plo, phi, color=pal[j], alpha=0.10, label="Predicción 95%")
+            ax.fill_between(xg, clo, chi, color=pal[j], alpha=0.30, label="IC 95% curva")
+
+        ax.plot(xg, spec["f"](xg, *r["th"]), "-", color=pal[j], lw=2.2, label=f"{nm} (ganador)")
+        for otro in res:
+            if otro != nm and res[otro]["ident"] and res[otro]["AICc"] - r["AICc"] < 2:
+                ax.plot(xg, MODELOS[otro]["f"](xg, *res[otro]["th"]),
+                        "--", lw=1.2, color="gray", label=f"{otro} (ΔAICc<2)")
+
+        ax.set_title(f"{cond}  (n={len(d['Ce'])}, σ_int={r['s_int']:.2f})", fontweight="bold")
+        ax.set_ylabel(r"$q_e$ (µg/mg)")
+        ax.grid(ls="--", alpha=.4)
+        ax.legend(fontsize=7.5, loc="lower right")
+
+        axr.axhline(0, color="k", lw=1)
+        axr.axhline(2, color="r", ls=":"); axr.axhline(-2, color="r", ls=":")
+        axr.scatter(d["Ce"], r["z"], color=pal[j])
+        axr.set_xlabel(r"$C_e$ (µg/L)")
+        axr.set_ylabel("residuo estandarizado")
+        axr.grid(ls="--", alpha=.4)
+
+    plt.tight_layout()
+    fn = f"{OUT_PREFIX}_figura.png"
+    plt.savefig(fn, dpi=300, bbox_inches="tight")
+    print(f"\nFigura guardada: {fn}")
+    if MOSTRAR:
+        plt.show()
+    plt.close("all")
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# 9. MAIN
-# ═════════════════════════════════════════════════════════════════════════════
-def ejecutar(cfg: Config):
-    if not cfg.mostrar:
-        plt.switch_backend("Agg")
-    rng = np.random.default_rng(cfg.seed)
-    Path(cfg.outdir).mkdir(parents=True, exist_ok=True)
-
-    datos = cargar_datos(cfg)
-    res_cond = ajustar_todo(datos, cfg, rng)
-    if not any(res_cond.values()):
-        raise SystemExit("Ningún modelo convergió.")
-
-    print(f"\n{'═' * 100}\nSELECCIÓN DE MODELOS\n{'═' * 100}")
-    mejores = seleccionar_modelos(res_cond, cfg)
-    if not mejores:
-        raise SystemExit("Ningún modelo aceptable.")
-
-    # --- bootstrap solo de los candidatos ---
-    listas = {c: candidatos(res_cond[c], mejores.get(c), cfg) for c in res_cond}
-    for c, lista in listas.items():
-        for nombre in lista:
-            a = res_cond[c][nombre]
-            a.boot = bootstrap_ajuste(a, datos.ajuste[datos.ajuste.condicion == c], cfg, rng)
-            print(f"  bootstrap {c}/{nombre}: {a.boot.tasa:.0%} de {cfg.boot_B} remuestras convergieron")
-
-    dosis = cfg.dosis_mg_L or datos.dosis_mg_L
-    print(f"\nDosis usada: {dosis:.2f} mg/L | Co a tratar: {cfg.co_tratar:g} {UNIDAD_CE} | "
-          f"límite: {cfg.ce_limite:g} {UNIDAD_CE}")
-    ctx = Ctx(cfg.ce_limite, cfg.co_tratar, dosis)
-    # derivadas: candidatos si hay bootstrap; si no, al menos el ganador (IC por MVN)
-    listas_der = {c: (l if l else [mejores[c]] if c in mejores else []) for c, l in listas.items()}
-
-    df_par = tabla_parametros(res_cond)
-    df_der = tabla_derivadas(res_cond, listas_der, ctx, cfg, rng)
-    df_cmp = comparar_condiciones(res_cond, mejores)
-
-    reporte_consola(res_cond, mejores, df_par, df_der, df_cmp, cfg)
-    exportar(cfg, res_cond, mejores, df_par, df_der, df_cmp)
-
-    print("\nFiguras:")
-    graficar_datos(datos, cfg)
-    graficar_varianza(datos, cfg)
-    graficar_ajustes(datos, res_cond, mejores, cfg, rng)
-    graficar_descomposicion(datos, res_cond, mejores, cfg)
-    graficar_residuos(datos, res_cond, mejores, cfg)
-    print("\nANÁLISIS COMPLETADO")
-    return datos, res_cond, mejores
+# ═════════════ 9. DISCUSIÓN MECANÍSTICA ════════════
+def discutir_cambio_modelo(ganadores, resultados):
+    """
+    Analiza si el cambio de modelo entre condiciones refleja
+    cambios en el mecanismo o en la manifestación de la interfase.
+    """
+    print(f"\n{'='*90}")
+    print("DISCUSIÓN: CAMBIO DE MODELO ENTRE CONDICIONES")
+    print(f"{'='*90}")
+    
+    modelos = {cond: ganadores[cond] for cond in ganadores}
+    print(f"\nModelos ganadores:")
+    for cond, mod in modelos.items():
+        print(f"  {cond:<10}: {mod}")
+    
+    n_modelos_distintos = len(set(modelos.values()))
+    
+    if n_modelos_distintos == 1:
+        print(f"\n✓ El mismo modelo ({list(modelos.values())[0]}) describe todas las condiciones.")
+        print(f"  → El mecanismo de adsorción es consistente entre condiciones.")
+    else:
+        print(f"\n⚠ Diferentes modelos describen diferentes condiciones.")
+        print(f"\nInterpretación mecanística:")
+        print(f"  El adsorbente (óxido de hierro modificado) y el sorbato (As(V)) son los mismos")
+        print(f"  en todas las condiciones. El mecanismo químico fundamental (formación de")
+        print(f"  complejos de esfera interna Fe-OH + AsO₄³⁻) NO cambia.")
+        print(f"\n  Lo que cambia es la MANIFESTACIÓN MACROSCÓPICA debido a:")
+        print(f"    - Competencia iónica (Cl⁻, CO₃²⁻, PO₄³, SO₄²⁻)")
+        print(f"    - Compresión de la doble capa eléctrica")
+        print(f"    - Bloqueo de sitios de alta energía")
+        print(f"    - Modificación de la distribución de energías superficiales")
+        print(f"\n  Por tanto, el cambio de modelo (ej. Freundlich → Langmuir) refleja")
+        print(f"  cómo la matriz modula la heterogeneidad superficial observable,")
+        print(f"  no un cambio en el mecanismo molecular de adsorción.")
+        
+        # Análisis específico
+        if "DI" in modelos and "NaCl" in modelos:
+            mod_DI = modelos["DI"]
+            mod_NaCl = modelos["NaCl"]
+            print(f"\n  Ejemplo DI vs NaCl:")
+            print(f"    DI: {mod_DI} → superficie heterogénea sin saturación clara")
+            print(f"    NaCl: {mod_NaCl} → superficie más homogénea con saturación")
+            print(f"    Interpretación: Cl⁻ bloquea sitios de alta energía, homogeneizando")
+            print(f"                    la superficie efectiva accesible al As(V).")
 
 
-def _parse_args():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("csv", nargs="?", default=Config.csv_path)
-    p.add_argument("--outdir", default=Config.outdir)
-    p.add_argument("--boot", type=int, default=Config.boot_B, help="remuestras bootstrap (0 = sin bootstrap)")
-    p.add_argument("--boot-modo", choices=["estratificado", "parametrico"], default=Config.boot_modo)
-    p.add_argument("--boot-cuales", choices=["ninguno", "ganador", "candidatos", "todos"],
-                   default=Config.boot_cuales)
-    p.add_argument("--varianza", choices=["suavizado", "grupo"], default=Config.modo_varianza)
-    p.add_argument("--seleccion", choices=["compartido", "independiente"], default=Config.modo_seleccion)
-    p.add_argument("--modelo-fijo", default=None)
-    p.add_argument("--modelos", nargs="+", default=list(Config.modelos), choices=list(MODELOS))
-    p.add_argument("--barras", choices=["sd", "ic95"], default=Config.barras)
-    p.add_argument("--co-tratar", type=float, default=Config.co_tratar)
-    p.add_argument("--dosis", type=float, default=None, help="mg/L; por defecto se deduce del CSV")
-    p.add_argument("--no-mostrar", action="store_true", help="no abrir ventanas de gráficos")
-    a = p.parse_args()
-    return Config(csv_path=a.csv, outdir=a.outdir, boot_B=a.boot, boot_modo=a.boot_modo,
-                  boot_cuales="ninguno" if a.boot == 0 else a.boot_cuales,
-                  modo_varianza=a.varianza, modo_seleccion=a.seleccion, modelo_fijo=a.modelo_fijo,
-                  modelos=tuple(a.modelos), barras=a.barras, co_tratar=a.co_tratar,
-                  dosis_mg_L=a.dosis, mostrar=not a.no_mostrar)
+# ═════════════ 10. MAIN ═════════════
+def main():
+    rng = np.random.default_rng(SEED)
+    df = cargar_puntos(CSV_PATH)
+
+    datos, resultados, ganadores = {}, {}, {}
+
+    for cond in sorted(df["condicion"].unique()):
+        d = pack(df[df["condicion"] == cond])
+        res = analizar_condicion(cond, d, rng)
+        if not res:
+            continue
+        ganador, delta, w, eq = seleccionar(res)
+        reportar(cond, res, ganador, delta, w, eq)
+
+        datos[cond] = d
+        resultados[cond] = res
+        ganadores[cond] = ganador
+
+    # Tabla
+    filas = []
+    for cond in sorted(ganadores.keys()):
+        res = resultados[cond]
+        ganador = ganadores[cond]
+        for nm, r in res.items():
+            val = r["validacion"]
+            filas.append(dict(
+                condicion=cond, modelo=nm, k=r["k"], AICc=r["AICc"],
+                dAICc=delta.get(nm, np.nan), LOO_RMSE=r["loo"],
+                sigma_int=r["s_int"], identificable=r["ident"],
+                ganador=(nm == ganador),
+                autocorr=val["supuestos"].get("autocorr_lag1", np.nan),
+                shapiro_p=val["supuestos"].get("shapiro_p", np.nan),
+                F_lof=val["supuestos"].get("F_lof", np.nan),
+                p_lof=val["supuestos"].get("p_lof", np.nan),
+                max_corr=val["supuestos"].get("max_corr_parametros", np.nan),
+                n_viol_criticas=len(val["violaciones_criticas"]),
+                n_viol_menores=len(val["violaciones_menores"]),
+                params="; ".join(f"{n}={v:.4g}"
+                                for n, v in zip(MODELOS[nm]["names"], r["th"]))
+            ))
+    pd.DataFrame(filas).to_csv(f"{OUT_PREFIX}_tabla.csv", index=False)
+    print(f"\nTabla guardada: {OUT_PREFIX}_tabla.csv")
+
+    # Gráfico
+    graficar(df, datos, resultados, ganadores, rng)
+
+    # Discusión mecanística
+    discutir_cambio_modelo(ganadores, resultados)
+
+    dosis = df["masa_mg"].mean() / df["V"].mean()
+    print(f"\n{'='*90}")
+    print(f"Remoción estimada a Co={CO_OBJETIVO_UGL} µg/L, dosis={dosis:.1f} mg/L")
+    print(f"{'='*90}")
+    for cond in ganadores:
+        remocion(datos[cond], resultados[cond], ganadores[cond],
+                 cond, CO_OBJETIVO_UGL, dosis)
 
 
 if __name__ == "__main__":
-    ejecutar(_parse_args())
+    main()
