@@ -5,6 +5,7 @@
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+from matplotlib.ticker import ScalarFormatter
 from scipy.stats import t as student_t
 from scipy.optimize import curve_fit, brentq
 import warnings
@@ -250,7 +251,17 @@ def graficar_4_muestras_1x4(df_stats, res_cin, mejores, bootstrap_results, sigma
     
     condiciones_objetivo = ['DW-DE-Fe', 'NaCl-DE', 'NaCl-DE-Fe', 'NW-DE-Fe']
     condiciones = [c for c in condiciones_objetivo if c in df_stats['condicion'].values]
-    n_cond = len(condiciones)
+    n_cond = len(condiciones)  # ← Asegúrate de que esta línea esté así
+    
+    # DEBUG: Ver cuántas condiciones hay realmente
+    print(f"DEBUG: condiciones_objetivo = {condiciones_objetivo}")
+    print(f"DEBUG: condiciones en df_stats = {list(df_stats['condicion'].unique())}")
+    print(f"DEBUG: condiciones a graficar = {condiciones}")
+    print(f"DEBUG: n_cond = {n_cond}")
+    
+    if n_cond == 0:
+        print("⚠ No hay condiciones válidas para graficar.")
+        return
     
     y_max_global = 0
     for cond in condiciones:
@@ -261,6 +272,7 @@ def graficar_4_muestras_1x4(df_stats, res_cin, mejores, bootstrap_results, sigma
         y_max_global = max(y_max_global, y_max_cond)
     y_max_global *= 1.15
     
+    # Crear figura con n_cond columnas
     fig, axes = plt.subplots(1, n_cond, figsize=(5.5 * n_cond, 5.5), squeeze=False)
     
     colores = {'DW-DE-Fe': '#1f77b4', 'NaCl-DE': '#2ca02c', 'NaCl-DE-Fe': '#d62728', 'NW-DE-Fe': '#9467bd'}
@@ -268,12 +280,12 @@ def graficar_4_muestras_1x4(df_stats, res_cin, mejores, bootstrap_results, sigma
     for j, cond in enumerate(condiciones):
         sub = df_stats[df_stats['condicion'] == cond]
         color = colores.get(cond, 'gray')
-        ax = axes[0, j]
+        ax = axes[0, j]  # ← Aquí fallaba porque axes tenía menos columnas que elementos en condiciones
         
         yerr_data = sub['qt_std'].values if 'qt_std' in sub.columns else np.zeros(len(sub))
         yerr_data = np.nan_to_num(yerr_data, nan=0.1)
         ax.errorbar(sub['t'].values, sub['qt_mean'].values, yerr=yerr_data,
-                    fmt='o', ms=6, capsize=3, color=color, zorder=5, label='Datos (±1σ)')
+                    fmt='o', ms=6, capsize=3, color=color, zorder=5, label='Data (±1σ)')
         
         if cond in mejores and cond in res_cin:
             mejor = mejores[cond]
@@ -296,15 +308,11 @@ def graficar_4_muestras_1x4(df_stats, res_cin, mejores, bootstrap_results, sigma
                 pcov = r.get('pcov')
                 if pcov is not None and np.all(np.isfinite(pcov)):
                     try:
-                        # ══════════════════════════════════════════════════════════════════════
-                        # BANDA DE PREDICCIÓN (confianza del modelo + σ_int)
-                        # ══════════════════════════════════════════════════════════════════════
                         n_pts = r['n_points']
                         k_params = len(popt)
                         dof = max(n_pts - k_params, 1)
                         t_factor = student_t.ppf(0.975, dof)
                         
-                        # 1. Incertidumbre del modelo (delta method)
                         y_pred = cfg['func'](t_curve, *popt)
                         n_points = len(t_curve)
                         J = np.zeros((n_points, k_params))
@@ -317,22 +325,19 @@ def graficar_4_muestras_1x4(df_stats, res_cin, mejores, bootstrap_results, sigma
                         
                         var_modelo = np.array([J[i] @ pcov @ J[i] for i in range(n_points)])
                         
-                        # 2. Error intrínseco (σ_int)
                         s_int = sigma_int_dict.get(cond, {}).get(mejor, 0.05)
                         
-                        # 3. Banda de predicción: combinar ambos
                         var_pred = var_modelo + s_int**2
                         sigma_pred = np.sqrt(var_pred)
                         
                         y_upper = y_pred + t_factor * sigma_pred
                         y_lower = y_pred - t_factor * sigma_pred
                         
-                        # Filtrar valores no físicos
                         y_lower = np.maximum(y_lower, 0)
                         
                         ax.fill_between(t_curve, y_lower, y_upper, 
                                        color=color, alpha=0.20, 
-                                       label=f"Predicción 95% (σ_int={s_int:.3f})")
+                                       label=f"Prediction 95% (σ_int={s_int:.3f})")
                         print(f"  {cond}: banda de predicción con σ_int={s_int:.3f}, t={t_factor:.2f}")
                     except Exception as e:
                         print(f"⚠ {cond}: error en bandas: {e}")
@@ -349,9 +354,120 @@ def graficar_4_muestras_1x4(df_stats, res_cin, mejores, bootstrap_results, sigma
         ax.set_xticklabels([f'{int(t)}' for t in tiempos_exp], rotation=45, ha='right', fontsize=8)
     
     plt.tight_layout()
-    fn = "cinetica_4_muestras_1x4.png"
+    fn = "cinetica_1x4.png"
     plt.savefig(fn, dpi=300, bbox_inches="tight")
     print(f"\n📊 Figura 1x4 guardada: {fn}")
+    plt.show()
+    plt.close("all")
+
+def graficar_4_muestras_2x2(df_stats, res_cin, mejores, bootstrap_results, sigma_int_dict, rng=None):
+    if rng is None: rng = np.random.default_rng(2026)
+    
+    condiciones_objetivo = ['DW-DE-Fe', 'NaCl-DE', 'NaCl-DE-Fe', 'NW-DE-Fe']
+    condiciones = [c for c in condiciones_objetivo if c in df_stats['condicion'].values]
+    
+    # Forzamos layout 2x2 (asumiendo que hay 4 condiciones)
+    fig, axes = plt.subplots(2, 2, figsize=(8, 8), squeeze=False)
+    
+    colores = {'DW-DE-Fe': '#1f77b4', 'NaCl-DE': '#2ca02c', 'NaCl-DE-Fe': '#d62728', 'NW-DE-Fe': '#9467bd'}
+    
+    # Calcular rango global Y
+    y_max_global = 0
+    for cond in condiciones:
+        sub = df_stats[df_stats['condicion'] == cond]
+        yerr_data = sub['qt_std'].values if 'qt_std' in sub.columns else np.zeros(len(sub))
+        yerr_data = np.nan_to_num(yerr_data, nan=0.1)
+        y_max_cond = (sub['qt_mean'] + yerr_data).max()
+        y_max_global = max(y_max_global, y_max_cond)
+    y_max_global *= 1.15
+    
+    for j, cond in enumerate(condiciones):
+        # Mapeo de índice lineal (0,1,2,3) a coordenadas 2D (fila, columna)
+        row = j // 2
+        col = j % 2
+        ax = axes[row, col]
+        
+        sub = df_stats[df_stats['condicion'] == cond]
+        color = colores.get(cond, 'gray')
+        
+        yerr_data = sub['qt_std'].values if 'qt_std' in sub.columns else np.zeros(len(sub))
+        yerr_data = np.nan_to_num(yerr_data, nan=0.1)
+        ax.errorbar(sub['t'].values, sub['qt_mean'].values, yerr=yerr_data,
+                    fmt='o', ms=6, capsize=3, color=color, zorder=5, label='Data (±1σ)')
+        
+        if cond in mejores and cond in res_cin:
+            mejor = mejores[cond]
+            r = res_cin[cond][mejor]
+            cfg = MODELOS_CINETICA[mejor]
+            popt = r.get('popt')
+            
+            if popt is not None and np.all(np.isfinite(popt)):
+                t_max = sub['t'].max()
+                t_min_plot = max(sub['t'].min(), 1.0)
+                t_curve = np.linspace(t_min_plot, t_max * 1.05, 300)
+                
+                try:
+                    y_curve = cfg['func'](t_curve, *popt)
+                    mask_finite = np.isfinite(y_curve)
+                    ax.plot(t_curve[mask_finite], y_curve[mask_finite], '-', 
+                           color=color, lw=2.2, label=f'{mejor} (R²={r["R2"]:.3f})')
+                except Exception: pass
+                
+                pcov = r.get('pcov')
+                if pcov is not None and np.all(np.isfinite(pcov)):
+                    try:
+                        n_pts = r['n_points']
+                        k_params = len(popt)
+                        dof = max(n_pts - k_params, 1)
+                        t_factor = student_t.ppf(0.975, dof)
+                        
+                        y_pred = cfg['func'](t_curve, *popt)
+                        n_points = len(t_curve)
+                        J = np.zeros((n_points, k_params))
+                        eps = 1e-6
+                        for i in range(k_params):
+                            popt_plus = popt.copy()
+                            popt_plus[i] += eps
+                            y_plus = cfg['func'](t_curve, *popt_plus)
+                            J[:, i] = (y_plus - y_pred) / eps
+                        
+                        var_modelo = np.array([J[i] @ pcov @ J[i] for i in range(n_points)])
+                        s_int = sigma_int_dict.get(cond, {}).get(mejor, 0.05)
+                        var_pred = var_modelo + s_int**2
+                        sigma_pred = np.sqrt(var_pred)
+                        
+                        y_upper = y_pred + t_factor * sigma_pred
+                        y_lower = np.maximum(y_pred - t_factor * sigma_pred, 0)
+                        
+                        ax.fill_between(t_curve, y_lower, y_upper, 
+                                       color=color, alpha=0.20, 
+                                       label=f"Prediction 95% (σ_int={s_int:.3f})")
+                    except Exception as e:
+                        print(f"⚠ {cond}: error en bandas: {e}")
+        
+        ax.set_title(f"{cond}\n(n={len(sub)})", fontweight="bold", fontsize=11)
+        ax.set_xlabel(r"$t$ (min)", fontsize=10)
+        # Poner ylabel solo en la columna izquierda (col == 0)
+        if col == 0: ax.set_ylabel(r"$q_t$ (µg/mg)", fontsize=10)
+        ax.set_ylim(0, y_max_global)
+        ax.grid(ls="--", alpha=0.4)
+        ax.legend(fontsize=7, loc="lower right")
+        
+        tiempos_exp = sorted(sub['t'].unique())
+        ax.set_xscale('log')
+        ax.set_xticks(tiempos_exp)
+        ax.set_xticklabels([f'{int(t)}' for t in tiempos_exp], rotation=90, ha='right', fontsize=8)
+
+    # Si hay menos de 4 condiciones, ocultar los subplots vacíos
+    for j in range(len(condiciones), 4):
+        row = j // 2
+        col = j % 2
+        axes[row, col].axis('off')
+
+    plt.tight_layout()
+    fn = "cinetica_2x2.png"
+    plt.savefig(fn, dpi=300, bbox_inches="tight")
+    print(f"\n📊 Figura 2x2 guardada: {fn}")
     plt.show()
     plt.close("all")
 
@@ -363,12 +479,16 @@ def graficar_todas_juntas(df_stats, res_cin, mejores, bootstrap_results, sigma_i
     condiciones_objetivo = ['DW-DE-Fe', 'NaCl-DE', 'NaCl-DE-Fe', 'NW-DE-Fe']
     condiciones = [c for c in condiciones_objetivo if c in df_stats['condicion'].values]
     
-    fig, ax = plt.subplots(figsize=(11, 7))
+    fig, ax = plt.subplots(figsize=(3.4, 2.5))
     
-    colores = {'DW-DE-Fe': '#1f77b4', 'NaCl-DE': '#2ca02c', 'NaCl-DE-Fe': '#d62728', 'NW-DE-Fe': '#9467bd'}
+    colores = {
+        'DW-DE-Fe': '#1f77b4',
+        'NaCl-DE': '#2ca02c',
+        'NaCl-DE-Fe': '#d62728',
+        'NW-DE-Fe': '#9467bd',
+    }
     markers = {'DW-DE-Fe': 'o', 'NaCl-DE': 's', 'NaCl-DE-Fe': '^', 'NW-DE-Fe': 'D'}
-    
-    # Calcular rango global Y (incluyendo barras de error)
+
     y_max_global = 0
     for cond in condiciones:
         sub = df_stats[df_stats['condicion'] == cond]
@@ -376,46 +496,68 @@ def graficar_todas_juntas(df_stats, res_cin, mejores, bootstrap_results, sigma_i
         yerr_data = np.nan_to_num(yerr_data, nan=0.1)
         y_max_cond = (sub['qt_mean'] + yerr_data).max()
         y_max_global = max(y_max_global, y_max_cond)
-    y_max_global *= 1.15  # 15% de margen superior
-    
-    # Graficar cada condición
+    y_max_global *= 1.15
+
     for cond in condiciones:
         sub = df_stats[df_stats['condicion'] == cond]
         color = colores.get(cond, 'gray')
         marker = markers.get(cond, 'o')
-        
+
         yerr_data = sub['qt_std'].values if 'qt_std' in sub.columns else np.zeros(len(sub))
         yerr_data = np.nan_to_num(yerr_data, nan=0.1)
-        
-        ax.errorbar(sub['t'].values, sub['qt_mean'].values, 
-                    yerr=yerr_data,
-                    fmt=marker, ms=7, capsize=4, 
-                    color=color, zorder=5, 
-                    label=f'{cond} (n={len(sub)})', 
-                    alpha=0.85,
-                    linestyle='-',  # Línea conectando puntos
-                    linewidth=1.5)
-    
-    # Configuración del gráfico
-    ax.set_xlabel('Tiempo (min)', fontsize=12)
-    ax.set_ylabel(r'$q_t$ (µg/mg)', fontsize=12)
-    ax.set_title('Comparación de cinéticas de adsorción de As(V)', fontsize=14, fontweight='bold')
-    
-    # Eje Y unificado
+
+        ax.errorbar(
+            sub['t'].values,
+            sub['qt_mean'].values,
+            yerr=yerr_data,
+            fmt=marker,
+            ms=4,
+            capsize=2,
+            elinewidth=0.8,
+            markeredgewidth=0.8,
+            color=color,
+            zorder=5,
+            label=f'{cond} (n={len(sub)})',
+            alpha=0.9,
+            linestyle='-',
+            linewidth=1.1,
+        )
+
+    ax.set_xlabel('Time (min)', fontsize=8.5, labelpad=2)
+    ax.set_ylabel(r'$q_t$ ($\mu\mathrm{g\ mg}^{-1}$)', fontsize=8.5, labelpad=2)
+
     ax.set_ylim(0, y_max_global)
+    ax.tick_params(axis='y', labelsize=7.5, length=2.5, pad=2)
+
+    todos_tiempos = sorted(df_stats['t'].unique())
     
-    # Eje X con ticks en tiempos experimentales
+    ax.set_xscale('log')
     todos_tiempos = sorted(df_stats['t'].unique())
     ax.set_xticks(todos_tiempos)
-    ax.set_xticklabels([f'{int(t)}' for t in todos_tiempos], rotation=45, ha='right', fontsize=9)
-    
-    ax.legend(fontsize=9, loc='lower right', framealpha=0.9, ncol=2)
-    ax.grid(ls='--', alpha=0.4)
-    
-    plt.tight_layout()
+    ax.xaxis.set_major_formatter(ScalarFormatter())
+    ax.ticklabel_format(axis='x', style='plain')
+    ax.set_xticklabels([f'{int(t)}' for t in todos_tiempos], rotation=90, ha='right', fontsize=7)
+
+    ax.legend(
+        fontsize=6.5,
+        loc='lower right',
+        frameon=True,
+        facecolor='white',
+        edgecolor='none',
+        framealpha=0.8,
+        ncol=2,
+        markerscale=0.75,
+        handlelength=1.1,
+        handletextpad=0.35,
+        columnspacing=0.6,
+        labelspacing=0.25,
+        borderpad=0.25,
+    )
+    ax.grid(ls='--', alpha=0.35, linewidth=0.6)
+
     fn = 'cinetica_todas_juntas_datos.png'
-    plt.savefig(fn, dpi=300, bbox_inches='tight')
-    print(f"📊 Figura conjunta (solo datos) guardada: {fn}")
+    plt.savefig(fn, dpi=300, bbox_inches='tight', pad_inches=0.02)
+    print(f"Figura conjunta (solo datos) guardada: {fn}")
     plt.show()
 
 # ═════════════ 6. BOOTSTRAP Y SIGMA INT ═════════════
@@ -578,6 +720,69 @@ def graficar_especiacion_y_cinetica(df_stats, res_cin, mejores, bootstrap_result
     print("📊 Figura compuesta guardada: figura_especiacion_y_cinetica.png")
     plt.show()
 
+def generar_tabla_latex_cinetica(res_cin, mejores, sigma_int_dict, filename="tabla_cinetica.tex"):
+    """
+    Genera una tabla en formato LaTeX con los parámetros de los mejores modelos cinéticos.
+    """
+    # Mapeo de nombres de parámetros a símbolos LaTeX
+    latex_symbols = {
+        'alpha': r'$\alpha$', 'beta': r'$\beta$',
+        'qe': r'$q_e$', 'k1': r'$k_1$', 'k2': r'$k_2$',
+        'kAv': r'$k_{Av}$', 'n': r'$n$',
+        'kid': r'$k_{id}$', 'C': r'$C$'
+    }
+    
+    condiciones_objetivo = ['DW-DE-Fe', 'NaCl-DE', 'NaCl-DE-Fe', 'NW-DE-Fe']
+    
+    # Iniciar string de LaTeX
+    latex_code = r"""
+\begin{table}[htbp]
+\centering
+\caption{Kinetic parameters for As(V) adsorption on Fe-modified diatomaceous earth.}
+\label{tab:kinetic_params}
+\begin{tabular}{llccc c}
+\toprule
+\textbf{Matrix} & \textbf{Model} & \textbf{Param 1} & \textbf{Param 2} & \textbf{Param 3} & \textbf{$R^2$} \\
+\midrule
+"""
+    
+    for cond in condiciones_objetivo:
+        if cond in mejores and cond in res_cin:
+            mejor = mejores[cond]
+            r = res_cin[cond][mejor]
+            params = r['params']
+            r2 = r['R2']
+            
+            # Formatear parámetros
+            p_vals = []
+            for pname in r['params']:
+                sym = latex_symbols.get(pname, pname)
+                val = params[pname]
+                # Usar 3 cifras significativas
+                p_vals.append(f"${sym} = {val:.3g}$")
+            
+            # Rellenar con guiones si el modelo tiene menos de 3 parámetros
+            while len(p_vals) < 3:
+                p_vals.append("--")
+            
+            latex_code += f"{cond} & {mejor} & {p_vals[0]} & {p_vals[1]} & {p_vals[2]} & {r2:.3f} \\\\\n"
+        else:
+            # Caso para NaCl-DE (sin modelo válido)
+            latex_code += f"{cond} & -- & -- & -- & -- & -- \\\\\n"
+            
+    latex_code += r"""
+\bottomrule
+\end{tabular}
+\end{table}
+"""
+    
+    # Guardar en archivo .tex
+    with open(filename, 'w') as f:
+        f.write(latex_code)
+    print(f"📊 Tabla LaTeX guardada en: {filename}")
+    print("\n--- Vista previa de la tabla ---")
+    print(latex_code)
+
 # ═════════════ 7. MAIN ═════════════
 if __name__ == "__main__":
     CSV_PATH = "DatosCineticasTodas1.csv"
@@ -619,7 +824,13 @@ if __name__ == "__main__":
     print("\n" + "="*80)
     print("GENERACIÓN DE GRÁFICOS")
     print("="*80)
-    graficar_4_muestras_1x4(df_stats, res_cin, mejores, bootstrap_results, sigma_int_dict, rng)
+    #graficar_4_muestras_1x4(df_stats, res_cin, mejores, bootstrap_results, sigma_int_dict, rng)
+    graficar_4_muestras_2x2(df_stats, res_cin, mejores, bootstrap_results, sigma_int_dict, rng)
     graficar_todas_juntas(df_stats, res_cin, mejores, bootstrap_results, sigma_int_dict, rng)
     graficar_especiacion_y_cinetica(df_stats, res_cin, mejores, bootstrap_results, sigma_int_dict, rng)
     print("\n✅ ANÁLISIS COMPLETADO")
+
+    print("\n" + "="*80)
+    print("GENERACIÓN DE TABLA LATEX")
+    print("="*80)
+    generar_tabla_latex_cinetica(res_cin, mejores, sigma_int_dict)

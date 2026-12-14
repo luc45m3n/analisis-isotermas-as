@@ -46,3 +46,14 @@ plt.ylabel(r'$q_{e}$ [mg As/g Fe]')
 plt.tight_layout()
 plt.show()
 
+# Graficar
+plt.figure(figsize=(8.5/2.54, 8.5/2.54))
+
+plt.bar(x, y*(0.05*0.7), color='k', width= 2.5)  # puntos originales
+plt.xlabel('Iron Loading [wt%]')
+plt.ylabel(r'$q_{e}$ [$\mu$g As/mg]')
+#plt.title('Capacidad de adsorción (Qe) vs Cobertura [%]')
+#plt.grid(True, alpha=0.3)
+#plt.legend()
+plt.tight_layout()
+plt.show()
