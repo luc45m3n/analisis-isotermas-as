@@ -454,7 +454,7 @@ def graficar_4_muestras_2x2(df_stats, res_cin, mejores, bootstrap_results, sigma
         ax.legend(fontsize=7, loc="lower right")
         
         tiempos_exp = sorted(sub['t'].unique())
-        ax.set_xscale('log')
+        #ax.set_xscale('log')
         ax.set_xticks(tiempos_exp)
         ax.set_xticklabels([f'{int(t)}' for t in tiempos_exp], rotation=90, ha='right', fontsize=8)
 
@@ -468,6 +468,87 @@ def graficar_4_muestras_2x2(df_stats, res_cin, mejores, bootstrap_results, sigma
     fn = "cinetica_2x2.png"
     plt.savefig(fn, dpi=300, bbox_inches="tight")
     print(f"\n📊 Figura 2x2 guardada: {fn}")
+    plt.show()
+    plt.close("all")
+
+def graficar_cinetica_unificada(df_stats, res_cin, mejores, sigma_int_dict, rng=None):
+    """
+    Unifica las 4 condiciones cinéticas en un solo gráfico sin bandas de confianza.
+    Solo puntos experimentales (±1σ) + curvas de modelos.
+    """
+    if rng is None:
+        rng = np.random.default_rng(2026)
+    
+    condiciones_objetivo = ['DW-DE-Fe', 'NaCl-DE', 'NaCl-DE-Fe', 'NW-DE-Fe']
+    condiciones = [c for c in condiciones_objetivo if c in df_stats['condicion'].values]
+    
+    fig, ax = plt.subplots(1, 1, figsize=(5, 5))
+    
+    colores = {
+        'DW-DE-Fe': '#1f77b4',    # azul
+        'NaCl-DE': '#2ca02c',     # verde
+        'NaCl-DE-Fe': '#d62728',  # rojo
+        'NW-DE-Fe': '#9467bd'     # violeta
+    }
+    
+    # Calcular rango global Y
+    y_max_global = 0
+    for cond in condiciones:
+        sub = df_stats[df_stats['condicion'] == cond]
+        yerr_data = sub['qt_std'].values if 'qt_std' in sub.columns else np.zeros(len(sub))
+        yerr_data = np.nan_to_num(yerr_data, nan=0.1)
+        y_max_cond = (sub['qt_mean'] + yerr_data).max()
+        y_max_global = max(y_max_global, y_max_cond)
+    y_max_global *= 1.15
+    
+    # Ticks de tiempo (unificados)
+    tiempos_exp = sorted(df_stats['t'].unique())
+    
+    for cond in condiciones:
+        sub = df_stats[df_stats['condicion'] == cond]
+        color = colores.get(cond, 'gray')
+        
+        # Datos experimentales con barras de error
+        yerr_data = sub['qt_std'].values if 'qt_std' in sub.columns else np.zeros(len(sub))
+        yerr_data = np.nan_to_num(yerr_data, nan=0.1)
+        ax.errorbar(sub['t'].values, sub['qt_mean'].values, yerr=yerr_data,
+                    fmt='o', ms=6, capsize=3, color=color, zorder=5,
+                    label=f'{cond} (data)')
+        
+        # Curva del modelo (sin bandas)
+        if cond in mejores and cond in res_cin:
+            mejor = mejores[cond]
+            r = res_cin[cond][mejor]
+            cfg = MODELOS_CINETICA[mejor]
+            popt = r.get('popt')
+            
+            if popt is not None and np.all(np.isfinite(popt)):
+                t_max = sub['t'].max()
+                t_min_plot = max(sub['t'].min(), 1.0)
+                t_curve = np.linspace(t_min_plot, t_max * 1.05, 300)
+                
+                try:
+                    y_curve = cfg['func'](t_curve, *popt)
+                    mask_finite = np.isfinite(y_curve)
+                    ax.plot(t_curve[mask_finite], y_curve[mask_finite], '-', 
+                           color=color, lw=2.2, zorder=3,
+                           label=f'{cond} ({mejor}, R²={r["R2"]:.3f})')
+                except Exception:
+                    pass
+    
+    # Ejes y formato
+    ax.set_xlabel(r"$t$ (min)", fontsize=11)
+    ax.set_ylabel(r"$q_t$ (µg/mg)", fontsize=11)
+    ax.set_ylim(0, y_max_global)
+    ax.set_xticks(tiempos_exp)
+    ax.set_xticklabels([f'{int(t)}' for t in tiempos_exp], rotation=45, ha='right', fontsize=9)
+    ax.grid(ls="--", alpha=0.4)
+    ax.legend(fontsize=8, loc="lower right", ncol=2)
+    
+    plt.tight_layout()
+    fn = "cinetica_unificada.png"
+    plt.savefig(fn, dpi=300, bbox_inches="tight")
+    print(f"\n📊 Figura unificada guardada: {fn}")
     plt.show()
     plt.close("all")
 
@@ -531,7 +612,7 @@ def graficar_todas_juntas(df_stats, res_cin, mejores, bootstrap_results, sigma_i
 
     todos_tiempos = sorted(df_stats['t'].unique())
     
-    ax.set_xscale('log')
+    #ax.set_xscale('log')
     todos_tiempos = sorted(df_stats['t'].unique())
     ax.set_xticks(todos_tiempos)
     ax.xaxis.set_major_formatter(ScalarFormatter())
@@ -825,9 +906,10 @@ if __name__ == "__main__":
     print("GENERACIÓN DE GRÁFICOS")
     print("="*80)
     #graficar_4_muestras_1x4(df_stats, res_cin, mejores, bootstrap_results, sigma_int_dict, rng)
-    graficar_4_muestras_2x2(df_stats, res_cin, mejores, bootstrap_results, sigma_int_dict, rng)
+    #graficar_4_muestras_2x2(df_stats, res_cin, mejores, bootstrap_results, sigma_int_dict, rng)
     graficar_todas_juntas(df_stats, res_cin, mejores, bootstrap_results, sigma_int_dict, rng)
-    graficar_especiacion_y_cinetica(df_stats, res_cin, mejores, bootstrap_results, sigma_int_dict, rng)
+    graficar_cinetica_unificada(df_stats, res_cin, mejores, sigma_int_dict, rng)
+    #graficar_especiacion_y_cinetica(df_stats, res_cin, mejores, bootstrap_results, sigma_int_dict, rng)
     print("\n✅ ANÁLISIS COMPLETADO")
 
     print("\n" + "="*80)

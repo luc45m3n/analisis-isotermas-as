@@ -11,7 +11,12 @@ warnings.filterwarnings("ignore")
 import estudio_isoterma_V6 as m
 
 NV = m.NV
-SEL = {"DI": "Freundlich", "NaCl": "Sips", "Natural": "Langmuir"}     # modelos elegidos en la V6
+# En estudio_isoterma_V7_niveles_perfil.py, línea ~15
+SEL = {
+    "DW-DE-Fe": "Freundlich",
+    "NaCl-DE-Fe": "Sips",
+    "NW-DE-Fe": "Langmuir"
+}    # modelos elegidos en la V6
 
 def matriz_promedio(grp):
     ids = np.unique(grp); A = np.zeros((len(ids), len(grp)))
