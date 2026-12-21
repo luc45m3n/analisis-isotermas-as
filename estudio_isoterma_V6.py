@@ -537,7 +537,26 @@ def graficar(datos, resultados, ganadores, rng):
     if MOSTRAR: plt.show()
     plt.close("all")
 
-
+def guardar_diagnostico_residuos(cond, nm, spec, d, r, out_path):
+    mu = spec["f"](d["Ce"], *r["th"])
+    res_raw = d["Qe"] - mu
+    z = r["z"]
+    fig, axes = plt.subplots(2, 2, figsize=(9, 7))
+    axes[0, 0].scatter(mu, res_raw, s=25)
+    axes[0, 0].axhline(0, color="k", lw=1)
+    axes[0, 0].set(xlabel="Predicted Qe", ylabel="Raw residual", title=f"{cond} ({nm}) - Raw")
+    axes[0, 1].scatter(d["Ce"], z, s=25)
+    for yv in (-2, 0, 2):
+        axes[0, 1].axhline(yv, color="r" if yv else "k", ls=":" if yv else "-")
+    axes[0, 1].set(xlabel="Ce", ylabel="z (Cholesky)", title="Whitened residuals")
+    axes[1, 0].hist(z, bins=min(10, max(5, len(z)//2)), edgecolor="k", alpha=0.75)
+    axes[1, 0].set(xlabel="z", ylabel="Frequency", title=f"Shapiro p={shapiro(z)[1]:.3f}" if len(z) >= 3 else "z distribution")
+    pd.Series(z).groupby(d["grp"]).mean().plot(kind="bar", ax=axes[1, 1])
+    axes[1, 1].axhline(0, color="k", lw=1)
+    axes[1, 1].set(xlabel="Level (grp)", ylabel="Mean z", title="Mean z by level")
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
 # ═════════════ 7. MAIN ═════════════
 def main():
     rng = np.random.default_rng(SEED)
@@ -559,6 +578,7 @@ def main():
     if not ganadores:
         print("\n❌ Ningún modelo convergió."); return
     graficar(datos, resultados, ganadores, rng)
+    guardar_diagnostico_residuos(cond, nm, spec, d, r, 'C:/Users/Lucas/Documents/CNEA/Latex/Informe de Avance 2026-2027/python')
     print(f"\n{'='*90}\nANÁLISIS COMPLETADO\n{'='*90}")
 
 
