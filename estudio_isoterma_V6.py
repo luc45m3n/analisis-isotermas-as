@@ -500,7 +500,7 @@ def seleccionar(res):
     return min(eq, key=lambda k: (len(MODELOS[k]["names"]), delta[k])), delta, eq
 
 
-# ═════════════ 6. GRÁFICO ═════════════
+# ═════════════ 6. PLOTTING ═════════════
 def graficar(datos, resultados, ganadores, rng):
     conds = sorted(ganadores); n = len(conds)
     fig, axes = plt.subplots(2, n, figsize=(6.5 * n, 8.5), squeeze=False, gridspec_kw={"height_ratios": [3, 1]})
@@ -510,53 +510,137 @@ def graficar(datos, resultados, ganadores, rng):
         spec, r = MODELOS[nm], resultados[cond][nm]
         ax, axr = axes[0, j], axes[1, j]
         dg, Cn, Cc, _mu = comp_cov(spec["f"], r["th"], d, r["u"])
-        sq = np.sqrt(dg)                                              # incertidumbre propia de cada flacón
-        for gid in np.unique(d["grp"]):                               # error compartido del nivel (Co + calibración)
+        sq = np.sqrt(dg)                                              # per-flask uncertainty
+        for gid in np.unique(d["grp"]):                               # level-shared error (Co + calibration)
             idx = d["grp"] == gid
             w = np.zeros(len(idx)); w[idx] = 1.0 / idx.sum()
             sh = float(np.sqrt(w @ (Cn + Cc) @ w))
             ax.errorbar([d["Ce"][idx].mean()], [d["Qe"][idx].mean()], yerr=[sh], fmt="none", ecolor="0.6", elinewidth=5,
-                        alpha=0.35, capsize=0, zorder=2, label="Error compartido del nivel (Co + calibración), ±1σ" if gid == np.unique(d["grp"])[0] else None)
+                        alpha=0.35, capsize=0, zorder=2, label="Level-shared error (Co + calibration), ±1σ" if gid == np.unique(d["grp"])[0] else None)
         ax.errorbar(d["Ce"], d["Qe"], xerr=U_REP_CE * d["Ce"], yerr=sq, fmt="o", ms=6, capsize=3,
-                    color=pal[j], zorder=5, label="Flacones (±1σ propio)")
+                    color=pal[j], zorder=5, label="Flasks (±1σ)")
         xg = np.linspace(0.3 * d["Ce"].min(), 1.08 * d["Ce"].max(), 300)
         B = r.get("boot")
         if B is not None and len(B) >= 30:
             curvas = np.array([spec["f"](xg, *np.exp(u[:-NV])) for u in B])
             clo, chi = np.percentile(curvas, [2.5, 97.5], axis=0)
-            ax.fill_between(xg, clo, chi, color=pal[j], alpha=0.30, label="IC 95% curva")
-        ax.plot(xg, spec["f"](xg, *r["th"]), "-", color=pal[j], lw=2.2, label=f"{nm} (ganador)")
+            ax.fill_between(xg, clo, chi, color=pal[j], alpha=0.30, label="95% curve CI")
+        ax.plot(xg, spec["f"](xg, *r["th"]), "-", color=pal[j], lw=2.2, label=f"{nm} (selected)")
         ax.set_title(f"{cond}  (n={len(d['Ce'])}, h={r['σ']:.2f})", fontweight="bold")
         ax.set_ylabel(r"$q_e$ (µg/mg)"); ax.grid(ls="--", alpha=.4); ax.legend(fontsize=7.5, loc="lower right")
         axr.axhline(0, color="k", lw=1); axr.axhline(2, color="r", ls=":"); axr.axhline(-2, color="r", ls=":")
         axr.scatter(d["Ce"], r["z"], color=pal[j])
-        axr.set_xlabel(r"$C_e$ (µg/L)"); axr.set_ylabel("residuo estandarizado"); axr.grid(ls="--", alpha=.4)
+        axr.set_xlabel(r"$C_e$ (µg/L)"); axr.set_ylabel("standardized residuals"); axr.grid(ls="--", alpha=.4)
     plt.tight_layout()
     fn = f"{OUT_PREFIX}_figura.png"; plt.savefig(fn, dpi=300, bbox_inches="tight")
-    print(f"\nFigura guardada: {fn}")
+    print(f"\nFigure saved: {fn}")
     if MOSTRAR: plt.show()
     plt.close("all")
 
 def guardar_diagnostico_residuos(cond, nm, spec, d, r, out_path):
     mu = spec["f"](d["Ce"], *r["th"])
     res_raw = d["Qe"] - mu
-    z = r["z"]
+    z = np.asarray(r["z"], dtype=float)
+
     fig, axes = plt.subplots(2, 2, figsize=(9, 7))
+
     axes[0, 0].scatter(mu, res_raw, s=25)
     axes[0, 0].axhline(0, color="k", lw=1)
     axes[0, 0].set(xlabel="Predicted Qe", ylabel="Raw residual", title=f"{cond} ({nm}) - Raw")
+
     axes[0, 1].scatter(d["Ce"], z, s=25)
     for yv in (-2, 0, 2):
         axes[0, 1].axhline(yv, color="r" if yv else "k", ls=":" if yv else "-")
     axes[0, 1].set(xlabel="Ce", ylabel="z (Cholesky)", title="Whitened residuals")
-    axes[1, 0].hist(z, bins=min(10, max(5, len(z)//2)), edgecolor="k", alpha=0.75)
-    axes[1, 0].set(xlabel="z", ylabel="Frequency", title=f"Shapiro p={shapiro(z)[1]:.3f}" if len(z) >= 3 else "z distribution")
-    pd.Series(z).groupby(d["grp"]).mean().plot(kind="bar", ax=axes[1, 1])
+
+    if len(z) >= 3 and np.ptp(z) > 0:
+        p_sw = shapiro(z).pvalue
+        title_sw = f"Shapiro p={p_sw:.3f}"
+    else:
+        title_sw = "z distribution"
+    axes[1, 0].hist(z, bins=min(10, max(5, len(z) // 2)), edgecolor="k", alpha=0.75)
+    axes[1, 0].set(xlabel="z", ylabel="Frequency", title=title_sw)
+
+    grp_labels = pd.Series(d["grp"]).astype(str)
+    mean_z = pd.Series(z).groupby(grp_labels.values).mean()
+    mean_z.plot(kind="bar", ax=axes[1, 1], edgecolor="k", alpha=0.8)
     axes[1, 1].axhline(0, color="k", lw=1)
     axes[1, 1].set(xlabel="Level (grp)", ylabel="Mean z", title="Mean z by level")
+
     plt.tight_layout()
     plt.savefig(out_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
+
+def errores_delta_log(spec, d, fit):
+    """IC 95% aproximado en escala natural vía Jacobiano + covarianza (respaldo si bootstrap < 30)."""
+    u = fit["u"]
+    n_p = len(spec["names"])
+    eps = 1e-6
+    def grad_nll(u_vec):
+        g = np.zeros_like(u_vec)
+        f0 = nll(u_vec, spec, d)
+        for i in range(len(u_vec)):
+            up = u_vec.copy(); up[i] += eps
+            g[i] = (nll(up, spec, d) - f0) / eps
+        return g
+    # Hessiano numérico por diferencias finitas del gradiente
+    H = np.zeros((len(u), len(u)))
+    g0 = grad_nll(u)
+    for j in range(len(u)):
+        up = u.copy(); up[j] += eps
+        H[:, j] = (grad_nll(up) - g0) / eps
+    H = 0.5 * (H + H.T) + 1e-6 * np.eye(len(u))
+    try:
+        cov_u = np.linalg.inv(H)
+    except np.linalg.LinAlgError:
+        return {}, (np.nan, np.nan)
+    se_u = np.sqrt(np.clip(np.diag(cov_u), 0.0, None))
+    th = fit["th"]
+    ic_th = {
+        nm: (float(th[i] * np.exp(-1.96 * se_u[i])), float(th[i] * np.exp(1.96 * se_u[i])))
+        for i, nm in enumerate(spec["names"])
+    }
+    h = fit["σ"]
+    ic_h = (float(h * np.exp(-1.96 * se_u[-1])), float(h * np.exp(1.96 * se_u[-1])))
+    return ic_th, ic_h
+
+
+def exportar_tabla_todos_modelos(datos, resultados, out_csv="isotermas_todos_modelos.csv"):
+    """Exporta AICc, ΔAICc, h e IC 95% para TODOS los modelos ajustados."""
+    filas = []
+    for cond, res in resultados.items():
+        amin = min(v["AICc"] for v in res.values() if np.isfinite(v["AICc"]))
+        for nm, fit in res.items():
+            spec = MODELOS[nm]
+            ic = fit.get("ic") or {}
+            ic_h = fit.get("ic_sig", (np.nan, np.nan))
+            if not ic or not np.all(np.isfinite(ic_h)):
+                ic_delta, ic_h_delta = errores_delta_log(spec, datos[cond], fit)
+                if not ic: ic = ic_delta
+                if not np.all(np.isfinite(ic_h)): ic_h = ic_h_delta
+            params_str = "; ".join(
+                f"{p}={fit['th'][i]:.4g} [{ic.get(p,(np.nan,np.nan))[0]:.4g}, {ic.get(p,(np.nan,np.nan))[1]:.4g}]"
+                for i, p in enumerate(spec["names"])
+            )
+            filas.append({
+                "condicion": cond,
+                "modelo": nm,
+                "n": fit["n"],
+                "k": fit["k"],
+                "AICc": fit["AICc"],
+                "dAICc": fit["AICc"] - amin,
+                "h": fit["σ"],
+                "h_IC95_lo": ic_h[0],
+                "h_IC95_hi": ic_h[1],
+                "identificable": fit["ident"],
+                "boot_ok": fit.get("boot_ok", np.nan),
+                "parametros_IC95": params_str,
+            })
+    df_out = pd.DataFrame(filas).sort_values(["condicion", "dAICc"])
+    df_out.to_csv(out_csv, index=False)
+    print(f"\nTabla completa (todos los modelos) guardada en: {out_csv}")
+    print(df_out[["condicion", "modelo", "AICc", "dAICc", "h", "identificable"]].to_string(index=False))
+    return df_out
 # ═════════════ 7. MAIN ═════════════
 def main():
     rng = np.random.default_rng(SEED)
@@ -578,7 +662,22 @@ def main():
     if not ganadores:
         print("\n❌ Ningún modelo convergió."); return
     graficar(datos, resultados, ganadores, rng)
-    guardar_diagnostico_residuos(cond, nm, spec, d, r, 'C:/Users/Lucas/Documents/CNEA/Latex/Informe de Avance 2026-2027/python')
+    exportar_tabla_todos_modelos(datos, resultados, f"{OUT_PREFIX}_todos_modelos.csv")
+    objetivos = ["DW-DE-Fe", "NW-DE-Fe", "NaCl-DE-Fe"]  # o ["DW-DE-Fe", "NW-DE-Fe"]
+
+    from pathlib import Path
+    out_dir = Path(r"C:/Users/Lucas/Documents/CNEA/Latex/Informe de Avance 2026-2027/python")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    for cond in objetivos:
+        if cond not in ganadores:
+            continue
+        nm = ganadores[cond]
+        spec = MODELOS[nm]
+        d = datos[cond]
+        r = resultados[cond][nm]
+        out_path = out_dir / f"{OUT_PREFIX}_diagnostico_{cond}.png"
+        guardar_diagnostico_residuos(cond, nm, spec, d, r, str(out_path))
     print(f"\n{'='*90}\nANÁLISIS COMPLETADO\n{'='*90}")
 
 
